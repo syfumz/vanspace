@@ -1,11 +1,13 @@
 import * as THREE from 'three';
-import type { LampState, RadioState, TableState, TimeOfDay, TVState, WindowState } from '../shared/types';
+import type { LampState, QualityPreset, RadioState, TableState, TimeOfDay, TVState, WindowState } from '../shared/types';
 import { createProceduralTextures, paintTvStandby, WindowGlassPainter } from './textures';
 
 export interface VanSceneController {
   scene: THREE.Scene;
   interactables: THREE.Object3D[];
+  occluders: THREE.Object3D[];
   contactShadowTex: THREE.CanvasTexture;
+  setQuality: (quality: QualityPreset) => void;
   updateState: (params: {
     timeOfDay: TimeOfDay;
     lamp: LampState;
@@ -29,6 +31,8 @@ export interface VanSceneController {
       { x: number; y: number },
       { x: number; y: number },
     ];
+    normal: { x: number; y: number; z: number };
+    center: { x: number; y: number; z: number };
   };
   dispose: () => void;
 }
@@ -83,11 +87,16 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   const tex = createProceduralTextures(maxAnisotropy);
   const glassPainter = new WindowGlassPainter();
   const interactables: THREE.Object3D[] = [];
+  const occluders: THREE.Object3D[] = [];
+  let activeQuality: QualityPreset = 'medium';
 
   const registerInteractable = (obj: THREE.Object3D, tag: string, label: string) => {
     obj.userData.interactive = tag;
     obj.userData.interactiveLabel = label;
     interactables.push(obj);
+  };
+  const registerOccluder = (obj: THREE.Object3D) => {
+    occluders.push(obj);
   };
 
   // --- Shared PBR Materials ---
@@ -542,9 +551,11 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     back.position.set(0, 0.74, -0.2);
     back.rotation.x = -0.14;
     back.castShadow = true;
+    registerOccluder(back);
     seat.add(back);
     const headRest = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.16, 0.09), leatherMat);
     headRest.position.set(0, 1.12, -0.25);
+    registerOccluder(headRest);
     seat.add(headRest);
     [-1, 1].forEach((s) => {
       const arm = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.055, 0.32), matteBlackMat);
@@ -574,11 +585,13 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   const tablePost = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.042, 0.64, 14), matteBlackMat);
   tablePost.position.y = 0.35;
   tablePost.castShadow = true;
+  registerOccluder(tablePost);
   tableGroup.add(tablePost);
   const tableTop = new THREE.Mesh(new THREE.BoxGeometry(0.98, 0.048, 0.52), walnutMat);
   tableTop.position.y = 0.68;
   tableTop.castShadow = true;
   tableTop.receiveShadow = true;
+  registerOccluder(tableTop);
   tableGroup.add(tableTop);
 
   // Ceramic Coffee Mug + brass coaster
@@ -696,14 +709,29 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   const tvScreenMesh = new THREE.Mesh(new THREE.PlaneGeometry(1.18, 0.66), tvScreenMat);
   tvScreenMesh.position.z = -0.025;
   tvScreenMesh.rotation.y = Math.PI;
-  registerInteractable(tvScreenMesh, 'tv', 'Smart TV · Watch Together & Share Screen');
+  registerInteractable(tvScreenMesh, 'tv', 'Smart TV · Watch Together & Share Screen (E)');
   tvGroup.add(tvScreenMesh);
+
+  // Subtle recessed bezel lips framing the TV screen edges so video sits flush inside the frame
+  const lipH = new THREE.Mesh(new THREE.BoxGeometry(1.24, 0.028, 0.016), matteBlackMat);
+  lipH.position.set(0, 0.345, -0.031);
+  tvGroup.add(lipH);
+  const lipBot = lipH.clone();
+  lipBot.position.y = -0.345;
+  tvGroup.add(lipBot);
+  const lipL = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.72, 0.016), matteBlackMat);
+  lipL.position.set(-0.606, 0, -0.031);
+  tvGroup.add(lipL);
+  const lipR = lipL.clone();
+  lipR.position.x = 0.606;
+  tvGroup.add(lipR);
 
   // Subtle TV stand / media console below TV
   const consoleCabinet = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.36, 0.36), walnutMat);
   consoleCabinet.position.set(-0.18, 0.18, 1.0);
   consoleCabinet.castShadow = true;
   consoleCabinet.receiveShadow = true;
+  registerOccluder(consoleCabinet);
   vanGroup.add(consoleCabinet);
 
   // --- RADIO & DUAL SPEAKERS on console ---
@@ -783,6 +811,7 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   });
   const lampShade = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.19, 0.14, 20, 1, true), shadeMat);
   lampShade.position.y = -0.36;
+  registerOccluder(lampShade);
   lampGroup.add(lampShade);
 
   const lampBulb = new THREE.Mesh(new THREE.SphereGeometry(0.046, 12, 12), lampGlowMat);
@@ -1052,12 +1081,29 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     rainMat.opacity = 0.08 + curWindow.rainIntensity * 0.45;
   }
 
+  function setQuality(q: QualityPreset) {
+    activeQuality = q;
+    const drawCount = q === 'low' ? 140 : q === 'medium' ? 240 : rainCount;
+    rainGeo.setDrawRange(0, drawCount * 2);
+    if (!isSoftwareGl) {
+      outdoorKey.castShadow = q !== 'low';
+      const nextSize = q === 'high' ? 1024 : 512;
+      if (outdoorKey.shadow.mapSize.width !== nextSize) {
+        outdoorKey.shadow.mapSize.width = nextSize;
+        outdoorKey.shadow.mapSize.height = nextSize;
+        outdoorKey.shadow.map?.dispose();
+        outdoorKey.shadow.map = null;
+      }
+    }
+  }
+
   function updateFrame(dt: number, elapsed: number) {
-    // Animate rain streaks
+    // Animate rain streaks (respecting active quality budget)
     const pos = rainGeo.attributes.position as THREE.BufferAttribute;
+    const activeRainCount = activeQuality === 'low' ? 140 : activeQuality === 'medium' ? 240 : rainCount;
     const speed = (6.5 + curWindow.rainIntensity * 8.5) * dt;
     const streakLen = 0.28 + curWindow.rainIntensity * 0.35;
-    for (let i = 0; i < rainCount; i++) {
+    for (let i = 0; i < activeRainCount; i++) {
       let y = rainSeeds[i * 3 + 1] - speed;
       if (y < -1.1) y = 5.8 + Math.random() * 1.2;
       rainSeeds[i * 3 + 1] = y;
@@ -1107,10 +1153,11 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
       radioDialMat.emissiveIntensity = 0.28;
     }
 
-    // Throttle dynamic window rain canvas update (saves CPU on software GL)
-    if (elapsed - lastGlassPaint > (isSoftwareGl ? 0.35 : 0.08)) {
+    // Throttle dynamic window rain canvas update (saves CPU on software GL & Low quality)
+    const glassInterval = isSoftwareGl ? 0.35 : activeQuality === 'low' ? 0.2 : activeQuality === 'medium' ? 0.11 : 0.06;
+    if (elapsed - lastGlassPaint > glassInterval) {
       lastGlassPaint = elapsed;
-      glassPainter.update(isSoftwareGl ? 0.35 : 0.08, curWindow.fogLevel, curWindow.rainIntensity, curWindow.clearedPatches);
+      glassPainter.update(glassInterval, curWindow.fogLevel, curWindow.rainIntensity, curWindow.clearedPatches);
     }
 
     // Throttle TV standby canvas redraw
@@ -1142,6 +1189,7 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     new THREE.Vector3(TV_W / 2, -TV_H / 2, 0.004),
     new THREE.Vector3(-TV_W / 2, -TV_H / 2, 0.004),
   ];
+  const _tvCornerCam = new THREE.Vector3();
   const _tvProj = new THREE.Vector3();
   const _tvNormalMatrix = new THREE.Matrix3();
   const _tvOutCorners: [
@@ -1162,33 +1210,42 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     viewportHeight: number,
   ) {
     tvScreenMesh.updateWorldMatrix(true, false);
+    camera.updateMatrixWorld();
     _tvNormalMatrix.getNormalMatrix(tvScreenMesh.matrixWorld);
     _tvWorldNormal.set(0, 0, 1).applyMatrix3(_tvNormalMatrix).normalize();
     _tvCenter.set(0, 0, 0).applyMatrix4(tvScreenMesh.matrixWorld);
     _tvToCam.copy(camera.position).sub(_tvCenter).normalize();
 
-    if (_tvWorldNormal.dot(_tvToCam) < 0.06) {
-      return { visible: false, corners: _tvOutCorners };
+    const normalOut = { x: _tvWorldNormal.x, y: _tvWorldNormal.y, z: _tvWorldNormal.z };
+    const centerOut = { x: _tvCenter.x, y: _tvCenter.y, z: _tvCenter.z };
+
+    // Strict backface culling: TV video never shows from behind or extreme edge angles
+    if (_tvWorldNormal.dot(_tvToCam) < 0.12) {
+      return { visible: false, corners: _tvOutCorners, normal: normalOut, center: centerOut };
     }
 
     let anyInView = false;
     for (let i = 0; i < 4; i++) {
       _tvProj.copy(_tvCornersLocal[i]).applyMatrix4(tvScreenMesh.matrixWorld);
-      // Verify corner sits in front of the camera plane
+      // Verify corner lies strictly in front of camera near plane in view space
+      _tvCornerCam.copy(_tvProj).applyMatrix4(camera.matrixWorldInverse);
+      if (_tvCornerCam.z > -0.05) {
+        return { visible: false, corners: _tvOutCorners, normal: normalOut, center: centerOut };
+      }
       _tvProj.project(camera);
-      if (!Number.isFinite(_tvProj.x) || !Number.isFinite(_tvProj.y) || !Number.isFinite(_tvProj.z) || _tvProj.z < -1 || _tvProj.z > 1) {
-        return { visible: false, corners: _tvOutCorners };
+      if (!Number.isFinite(_tvProj.x) || !Number.isFinite(_tvProj.y) || !Number.isFinite(_tvProj.z)) {
+        return { visible: false, corners: _tvOutCorners, normal: normalOut, center: centerOut };
       }
       const sx = ((_tvProj.x + 1) * 0.5) * viewportWidth;
       const sy = ((1 - _tvProj.y) * 0.5) * viewportHeight;
       _tvOutCorners[i].x = sx;
       _tvOutCorners[i].y = sy;
-      if (sx >= -120 && sx <= viewportWidth + 120 && sy >= -120 && sy <= viewportHeight + 120) {
+      if (sx >= -160 && sx <= viewportWidth + 160 && sy >= -160 && sy <= viewportHeight + 160) {
         anyInView = true;
       }
     }
 
-    return { visible: anyInView, corners: _tvOutCorners };
+    return { visible: anyInView, corners: _tvOutCorners, normal: normalOut, center: centerOut };
   }
 
   function dispose() {
@@ -1208,7 +1265,9 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   return {
     scene,
     interactables,
+    occluders,
     contactShadowTex: tex.contactShadow,
+    setQuality,
     updateState,
     updateFrame,
     getTvScreenProjection,

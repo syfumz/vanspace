@@ -224,6 +224,12 @@ export default function App() {
 
       if (mode === 'playing' && !inInput && (e.key === 'h' || e.key === 'H')) {
         setHudHidden((h) => !h);
+        return;
+      }
+
+      if (mode === 'playing' && !inInput && (e.key === 'f' || e.key === 'F')) {
+        e.preventDefault();
+        void toggleFullscreen();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -455,6 +461,8 @@ export default function App() {
         youId={mp.youId}
         cameraPreset={cameraPreset}
         isTitleMode={mode === 'title'}
+        isSeated={isSeated}
+        hudHidden={hudHidden}
         quality={prefs.quality}
         cameraSensitivity={prefs.cameraSensitivity}
         showPlayerLabels={prefs.showPlayerLabels}

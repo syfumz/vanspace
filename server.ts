@@ -217,6 +217,29 @@ async function startServer(): Promise<void> {
     next();
   });
 
+  // Optional CORS support for split Vercel frontend + Render backend deployments
+  const corsOrigin = (process.env.ALLOWED_ORIGIN || '').trim();
+  if (corsOrigin) {
+    app.use('/api', (req, res, next) => {
+      const origin = req.headers.origin;
+      if (origin && (corsOrigin === '*' || corsOrigin.split(',').map((s) => s.trim()).includes(origin))) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+      next();
+    });
+  }
+
+  app.get('/health', (_req, res) => {
+    res.json({ ok: true, service: 'vanspace', time: Date.now() });
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'vanspace', time: Date.now() });
   });
@@ -836,8 +859,25 @@ async function startServer(): Promise<void> {
   });
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`[VANSPACE] Server listening on http://localhost:${PORT}`);
+    console.log(`[VANSPACE] Server listening on port ${PORT}`);
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[VANSPACE] Received ${signal}, shutting down cleanly...`);
+    db.flush();
+    for (const ws of wss.clients) {
+      try { ws.close(1001, 'Server restarting'); } catch { /* ignore */ }
+    }
+    wss.close(() => {
+      server.close(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(0), 4000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

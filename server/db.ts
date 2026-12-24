@@ -240,6 +240,18 @@ class VanSpaceDb {
     }, 250);
   }
 
+  public flush(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    try {
+      this.writeAtomic(this.data);
+    } catch (err) {
+      console.error('[VANSPACE DB] Failed to flush state:', err);
+    }
+  }
+
   public upsertUserAndProfile(userId: string, nickname?: string, character?: Partial<CharacterConfig>): UserProfile {
     const safeId = userId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || crypto.randomUUID();
     const now = Date.now();

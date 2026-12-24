@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type { SharedMediaItem, TVState } from '../shared/types';
 import { extractYouTubeVideoId, formatPlaybackTime, isAllowedMediaMime, MAX_UPLOAD_BYTES } from '../shared/validation';
+import { apiUrl } from '../utils/api';
 import {
   buildYouTubeSearchUrl,
   buildYouTubeWatchUrl,
@@ -264,7 +265,7 @@ export function MediaPanel({
         return;
       }
 
-      const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/media`, {
+      const res = await fetch(apiUrl(`/api/rooms/${encodeURIComponent(roomCode)}/media`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -295,7 +296,7 @@ export function MediaPanel({
       return;
     }
     try {
-      await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/media/${encodeURIComponent(item.id)}`, {
+      await fetch(apiUrl(`/api/rooms/${encodeURIComponent(roomCode)}/media/${encodeURIComponent(item.id)}`), {
         method: 'DELETE',
       });
     } catch {

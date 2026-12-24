@@ -27,6 +27,7 @@ import {
   sanitizeNickname,
   SEATS,
 } from '../shared/validation';
+import { apiUrl, buildWsUrl } from '../utils/api';
 
 export type ConnectionStatus = 'idle' | 'connecting' | 'connected' | 'local' | 'reconnecting' | 'error';
 
@@ -148,7 +149,7 @@ async function probeBackendAvailable(): Promise<boolean> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 4500);
   try {
-    const res = await fetch('/api/health', { cache: 'no-store', signal: controller.signal });
+    const res = await fetch(apiUrl('/api/health'), { cache: 'no-store', signal: controller.signal });
     if (!res.ok) return false;
     const ct = res.headers.get('content-type') || '';
     if (!ct.includes('application/json')) return false;
@@ -189,6 +190,7 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
   const wsRef = useRef<WebSocket | null>(null);
   const targetRoomRef = useRef<string | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef(0);
   const intentionallyClosedRef = useRef(false);
   const everConnectedRef = useRef(false);
   const connectAttemptIdRef = useRef(0);
@@ -383,10 +385,9 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
         return;
       }
 
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       let ws: WebSocket;
       try {
-        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+        ws = new WebSocket(buildWsUrl());
       } catch {
         activateLocalRoom(roomCode, localOverrides);
         return;
@@ -406,6 +407,7 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
           return;
         }
         everConnectedRef.current = true;
+        reconnectAttemptRef.current = 0;
         setIsLocalMode(false);
         setStatus('connected');
         sendWs({
@@ -525,11 +527,13 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
         }
         if (targetRoomRef.current) {
           setStatus('reconnecting');
+          const delayMs = Math.min(8000, Math.round(1500 * Math.pow(1.6, reconnectAttemptRef.current)));
+          reconnectAttemptRef.current += 1;
           reconnectTimerRef.current = window.setTimeout(() => {
             if (targetRoomRef.current && !intentionallyClosedRef.current) {
               connectToRoom(targetRoomRef.current);
             }
-          }, 2500);
+          }, delayMs);
         }
       };
 
@@ -542,6 +546,7 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
 
   const leaveRoom = useCallback(() => {
     connectAttemptIdRef.current += 1;
+    reconnectAttemptRef.current = 0;
     intentionallyClosedRef.current = true;
     targetRoomRef.current = null;
     if (reconnectTimerRef.current) {

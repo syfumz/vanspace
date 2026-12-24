@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Copy, Check, Lock, Users, X, ArrowRight, RefreshCw } from 'lucide-react';
 import type { PublicRoomSummary, RoomSettings, RoomState, TimeOfDay } from '../shared/types';
 import { isValidRoomCode, normalizeRoomCode } from '../shared/validation';
+import { apiUrl } from '../utils/api';
 
 interface BaseModalProps {
   title: string;
@@ -70,7 +71,7 @@ export function CreateRoomModal({
     setError(null);
     setBackendMissing(false);
     try {
-      const res = await fetch('/api/rooms', {
+      const res = await fetch(apiUrl('/api/rooms'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: name.trim(), description: description.trim(), type: roomType, hostId, timeOfDay }),
@@ -202,7 +203,7 @@ export function JoinRoomModal({
     setChecking(true);
     setError(null);
     try {
-      const res = await fetch(`/api/rooms/${encodeURIComponent(normalized)}`);
+      const res = await fetch(apiUrl(`/api/rooms/${encodeURIComponent(normalized)}`));
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('application/json')) {
         setError('Fitur Join multiplayer belum tersedia di deployment static (Vercel) karena tidak ada server WebSocket.');
@@ -273,7 +274,7 @@ export function PublicRoomsModal({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/rooms/public');
+      const res = await fetch(apiUrl('/api/rooms/public'));
       const ct = res.headers.get('content-type') || '';
       if (!res.ok || !ct.includes('application/json')) throw new Error('no-backend');
       const data = (await res.json()) as { rooms: PublicRoomSummary[] };

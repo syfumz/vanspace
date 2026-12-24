@@ -208,18 +208,46 @@ export function AtmospherePanel({
               className="van-slider"
             />
           </div>
-          <div className="flex items-center gap-3">
-            <span className="text-xs text-[#9c8c7c] w-16">Curtains</span>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={windowState.curtainOpen}
-              disabled={!canControlAtmosphere}
-              onChange={(e) => onUpdateWindow({ curtainOpen: Number(e.target.value) })}
-              className="van-slider"
-            />
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center gap-3">
+              <span className="text-xs text-[#9c8c7c] w-16">Curtains</span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={windowState.curtainOpen}
+                disabled={!canControlAtmosphere}
+                onChange={(e) => onUpdateWindow({ curtainOpen: Number(e.target.value) })}
+                className="van-slider"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                disabled={!canControlAtmosphere}
+                onClick={() => onUpdateWindow({ curtainOpen: 0 })}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer border disabled:opacity-45 transition-colors ${
+                  windowState.curtainOpen <= 0.08
+                    ? 'bg-[#2c221b] border-[#d98a4e]/60 text-[#f6f0e8]'
+                    : 'bg-[#211b17] border-[#f6f0e8]/10 text-[#b2a392] hover:text-[#f6f0e8]'
+                }`}
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                disabled={!canControlAtmosphere}
+                onClick={() => onUpdateWindow({ curtainOpen: 1 })}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer border disabled:opacity-45 transition-colors ${
+                  windowState.curtainOpen >= 0.92
+                    ? 'bg-[#2c221b] border-[#d98a4e]/60 text-[#f6f0e8]'
+                    : 'bg-[#211b17] border-[#f6f0e8]/10 text-[#b2a392] hover:text-[#f6f0e8]'
+                }`}
+              >
+                Open
+              </button>
+            </div>
           </div>
         </section>
 

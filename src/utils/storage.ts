@@ -1,5 +1,6 @@
 import type { CharacterConfig, UserPreferences, UserProfile } from '../shared/types';
 import { DEFAULT_CHARACTER, sanitizeCharacter, sanitizeNickname } from '../shared/validation';
+import { apiUrl } from './api';
 
 const STORAGE_KEY_PROFILE = 'vanspace.profile.v1';
 const STORAGE_KEY_PREFS = 'vanspace.prefs.v1';
@@ -65,7 +66,7 @@ export function saveLocalProfile(profile: UserProfile): void {
 
 export async function syncProfileFromServer(local: UserProfile): Promise<UserProfile> {
   try {
-    const res = await fetch(`/api/profile/${encodeURIComponent(local.id)}`);
+    const res = await fetch(apiUrl(`/api/profile/${encodeURIComponent(local.id)}`));
     const ct = res.headers.get('content-type') || '';
     if (!res.ok || !ct.includes('application/json')) {
       return local;
@@ -84,7 +85,7 @@ export async function syncProfileFromServer(local: UserProfile): Promise<UserPro
 export async function saveProfileToServer(profile: UserProfile): Promise<UserProfile> {
   saveLocalProfile(profile);
   try {
-    const res = await fetch(`/api/profile/${encodeURIComponent(profile.id)}`, {
+    const res = await fetch(apiUrl(`/api/profile/${encodeURIComponent(profile.id)}`), {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

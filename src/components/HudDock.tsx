@@ -110,7 +110,7 @@ export function HudDock({
     }
   };
 
-  const statusLabel =
+  const statusLabelDesktop =
     status === 'reconnecting'
       ? 'Reconnecting...'
       : status === 'connecting'
@@ -123,20 +123,41 @@ export function HudDock({
       ? `${room.players.length}/${room.settings.maxPlayers}`
       : 'Solo';
 
+  const statusLabelMobile =
+    status === 'reconnecting'
+      ? 'Sync...'
+      : status === 'connecting'
+      ? '...'
+      : status === 'local'
+      ? 'Solo'
+      : status === 'error'
+      ? 'Offline'
+      : room
+      ? `${room.players.length}/${room.settings.maxPlayers}`
+      : 'Solo';
+
   return (
-    <div className="pointer-events-none fixed inset-0 z-30 flex flex-col justify-between p-3 sm:p-4">
+    <div
+      className="pointer-events-none fixed inset-0 z-30 flex flex-col justify-between p-3 sm:p-4"
+      style={{
+        paddingTop: 'max(0.75rem, env(safe-area-inset-top))',
+        paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))',
+        paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
+        paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
+      }}
+    >
       {/* Top minimal corner bar */}
       <div className="flex items-start justify-between gap-2">
         {/* Top-left compact room info */}
         <div
-          className="pointer-events-auto flex items-center gap-2.5 px-3 py-2 rounded-lg text-[#f6f0e8]"
+          className="pointer-events-auto flex items-center gap-2 sm:gap-2.5 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-lg text-[#f6f0e8] min-w-0 overflow-hidden"
           style={{ backgroundColor: 'rgba(22, 17, 14, 0.86)', border: '1px solid rgba(246, 240, 232, 0.12)' }}
         >
-          <span className="font-display text-sm font-semibold tracking-tight whitespace-nowrap">VANSPACE</span>
+          <span className="font-display text-xs sm:text-sm font-semibold tracking-tight whitespace-nowrap">VANSPACE</span>
           {room && (
             <>
-              <span className="text-[#f6f0e8]/25" aria-hidden="true">·</span>
-              <span className="text-xs text-[#e7ddd0] truncate max-w-[110px] sm:max-w-[160px]">{room.name}</span>
+              <span className="hidden sm:inline text-[#f6f0e8]/25" aria-hidden="true">·</span>
+              <span className="hidden sm:inline text-xs text-[#e7ddd0] truncate max-w-[160px]">{room.name}</span>
               <span className="hidden sm:inline text-[#f6f0e8]/25" aria-hidden="true">·</span>
               <button
                 type="button"
@@ -148,20 +169,21 @@ export function HudDock({
                 {copied ? <Check className="w-3 h-3 text-[#7c9678]" /> : <Copy className="w-3 h-3" />}
               </button>
               <span className="text-[#f6f0e8]/25" aria-hidden="true">·</span>
-              <span className="text-[11px] font-mono tabular-nums text-[#b2a392] whitespace-nowrap">{statusLabel}</span>
+              <span className="sm:hidden text-[11px] font-mono tabular-nums text-[#b2a392] whitespace-nowrap">{statusLabelMobile}</span>
+              <span className="hidden sm:inline text-[11px] font-mono tabular-nums text-[#b2a392] whitespace-nowrap">{statusLabelDesktop}</span>
             </>
           )}
         </div>
 
         {/* Top-right compact utility buttons */}
-        <div className="pointer-events-auto flex items-center gap-1.5">
+        <div className="pointer-events-auto flex items-center gap-1 sm:gap-1.5 shrink-0">
           {room && (
             <button
               type="button"
               onClick={() => onOpenPanel(activePanel === 'privacy' ? 'none' : 'privacy')}
               aria-label="Room privacy and invite"
               title="Room privacy & invite"
-              className="w-10 h-10 rounded-lg flex items-center justify-center text-[#e7ddd0] hover:text-[#f6f0e8] cursor-pointer transition-colors"
+              className="w-9 h-9 sm:w-10 sm:h-10 rounded-lg flex items-center justify-center text-[#e7ddd0] hover:text-[#f6f0e8] cursor-pointer transition-colors"
               style={{ backgroundColor: 'rgba(22, 17, 14, 0.86)', border: '1px solid rgba(246, 240, 232, 0.12)' }}
             >
               <Shield className="w-4 h-4" />
@@ -172,7 +194,7 @@ export function HudDock({
             onClick={onOpenSettings}
             aria-label="Open settings"
             title="Settings"
-            className="w-10 h-10 rounded-lg flex items-center justify-center text-[#e7ddd0] hover:text-[#f6f0e8] cursor-pointer transition-colors"
+            className="w-9 h-9 sm:w-10 sm:h-10 rounded-lg flex items-center justify-center text-[#e7ddd0] hover:text-[#f6f0e8] cursor-pointer transition-colors"
             style={{ backgroundColor: 'rgba(22, 17, 14, 0.86)', border: '1px solid rgba(246, 240, 232, 0.12)' }}
           >
             <Settings className="w-4 h-4" />
@@ -181,8 +203,8 @@ export function HudDock({
             type="button"
             onClick={onToggleFullscreen}
             aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-            title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-            className="w-10 h-10 rounded-lg flex items-center justify-center text-[#e7ddd0] hover:text-[#f6f0e8] cursor-pointer transition-colors"
+            title={isFullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
+            className="w-9 h-9 sm:w-10 sm:h-10 rounded-lg flex items-center justify-center text-[#e7ddd0] hover:text-[#f6f0e8] cursor-pointer transition-colors"
             style={{ backgroundColor: 'rgba(22, 17, 14, 0.86)', border: '1px solid rgba(246, 240, 232, 0.12)' }}
           >
             {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
@@ -192,7 +214,7 @@ export function HudDock({
             onClick={onLeave}
             aria-label="Leave van to menu"
             title="Back to main menu"
-            className="w-10 h-10 rounded-lg flex items-center justify-center text-[#e7ddd0] hover:text-[#f28b75] cursor-pointer transition-colors"
+            className="w-9 h-9 sm:w-10 sm:h-10 rounded-lg flex items-center justify-center text-[#e7ddd0] hover:text-[#f28b75] cursor-pointer transition-colors"
             style={{ backgroundColor: 'rgba(22, 17, 14, 0.86)', border: '1px solid rgba(246, 240, 232, 0.12)' }}
           >
             <LogOut className="w-4 h-4" />
