@@ -29,6 +29,13 @@ import {
   polygonMayOverlapRect,
   type Point2D,
 } from '../shared/tvOcclusion';
+import {
+  createInitialTravelState,
+  startTravel,
+  stepTravelState,
+  type TravelPhase,
+  type TravelState,
+} from '../shared/travelEngine';
 
 export const TV_OVERLAY_WIDTH = 640;
 export const TV_OVERLAY_HEIGHT = 360;
@@ -38,11 +45,25 @@ export interface ViewTrigger {
   nonce: number;
 }
 
+export interface TravelTarget {
+  destination: EnvironmentPreset;
+  nonce: number;
+}
+
+export interface TravelStatusSnapshot {
+  phase: TravelPhase;
+  destination: EnvironmentPreset;
+  activeBiome: EnvironmentPreset;
+  speedKmh: number;
+  progress: number;
+}
+
 export interface VanViewportProps {
   room: RoomState | null;
   players: PlayerState[];
   youId: string;
   viewTrigger: ViewTrigger;
+  travelTarget: TravelTarget;
   activePov: PovPresetId;
   isFocusTv: boolean;
   isTitleMode: boolean;
@@ -57,6 +78,7 @@ export interface VanViewportProps {
   mediaImageEl: HTMLImageElement | null;
   tvOverlayRef?: React.RefObject<HTMLDivElement | null>;
   onThunder?: (delayMs: number) => void;
+  onTravelUpdate?: (snapshot: TravelStatusSnapshot) => void;
   onManualLook?: () => void;
   onInteract: (target: InteractiveTarget, uv?: { x: number; y: number }) => void;
   onWipeWindow: (uv: { x: number; y: number }) => void;
@@ -151,6 +173,17 @@ export function VanViewport(props: VanViewportProps) {
       povTransitionRef.current.active = true;
     }
   }, [props.viewTrigger.nonce, props.viewTrigger.target]);
+
+  // Decoupled camper van travel state (never resets active camera POV!)
+  const travelRef = useRef<TravelState>(createInitialTravelState(props.environmentPreset));
+  const lastTravelNonceRef = useRef(props.travelTarget.nonce);
+
+  useEffect(() => {
+    if (lastTravelNonceRef.current !== props.travelTarget.nonce) {
+      lastTravelNonceRef.current = props.travelTarget.nonce;
+      travelRef.current = startTravel(travelRef.current, props.travelTarget.destination);
+    }
+  }, [props.travelTarget.nonce, props.travelTarget.destination]);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -452,6 +485,9 @@ export function VanViewport(props: VanViewportProps) {
     let lastQuality = propsRef.current.quality;
     let lastSceneStateSig = '';
     let wasTitleMode = propsRef.current.isTitleMode;
+    let lastTravelReportAt = 0;
+    let lastReportedPhase: TravelPhase = 'idle';
+    let lastReportedBiome: EnvironmentPreset = travelRef.current.activeBiome;
 
     function afterDraw(cb: () => void) {
       if (disposed) return;
@@ -486,13 +522,14 @@ export function VanViewport(props: VanViewportProps) {
         applyQuality(p.quality);
       }
 
-      // Sync room scene state
+      // Sync room scene state (uses travel activeBiome so midpoint biome handoff renders smoothly)
       if (p.room) {
-        const sig = `${p.environmentPreset}|${p.rainPreset}|${p.room.timeOfDay}|${p.room.lamp.isOn}|${p.room.lamp.intensity}|${p.room.lamp.warmth}|${p.room.radio.isPlaying}|${p.room.radio.stationIndex}|${p.room.window.fogLevel}|${p.room.window.rainIntensity}|${p.room.window.curtainOpen}|${p.room.window.wipeSeed}|${p.room.window.clearedPatches.length}|${p.room.table.lanternOn}|${p.room.table.mugSteam}|${p.room.tv.mode}|${p.room.tv.videoId}|${p.room.tv.isPlaying}|${p.room.tv.volume}|${p.room.tv.activeMediaId}|${p.room.tv.activeMediaPage}|${p.screenVideoEl?.readyState ?? 0}|${p.mediaImageEl?.src ?? ''}`;
+        const renderedEnv = p.isTitleMode ? p.environmentPreset : travelRef.current.activeBiome;
+        const sig = `${renderedEnv}|${p.rainPreset}|${p.room.timeOfDay}|${p.room.lamp.isOn}|${p.room.lamp.intensity}|${p.room.lamp.warmth}|${p.room.radio.isPlaying}|${p.room.radio.stationIndex}|${p.room.window.fogLevel}|${p.room.window.rainIntensity}|${p.room.window.curtainOpen}|${p.room.window.wipeSeed}|${p.room.window.clearedPatches.length}|${p.room.table.lanternOn}|${p.room.table.mugSteam}|${p.room.tv.mode}|${p.room.tv.videoId}|${p.room.tv.isPlaying}|${p.room.tv.volume}|${p.room.tv.activeMediaId}|${p.room.tv.activeMediaPage}|${p.screenVideoEl?.readyState ?? 0}|${p.mediaImageEl?.src ?? ''}`;
         if (sig !== lastSceneStateSig) {
           lastSceneStateSig = sig;
           vanCtrl.updateState({
-            environmentPreset: p.environmentPreset,
+            environmentPreset: renderedEnv,
             rainPreset: p.rainPreset,
             timeOfDay: p.room.timeOfDay,
             lamp: p.room.lamp,
@@ -710,6 +747,19 @@ export function VanViewport(props: VanViewportProps) {
       elapsed += dt;
 
       const p = propsRef.current;
+
+      // Advance camper van travel physics synchronously before scene sync so biome swaps render same frame
+      if (!p.isTitleMode) {
+        const prevBiome = travelRef.current.activeBiome;
+        travelRef.current = stepTravelState(travelRef.current, dt, elapsed);
+        if (travelRef.current.activeBiome !== prevBiome) {
+          lastSceneStateSig = '';
+        }
+      } else if (travelRef.current.activeBiome !== p.environmentPreset || travelRef.current.phase !== 'idle') {
+        travelRef.current = createInitialTravelState(p.environmentPreset);
+        lastSceneStateSig = '';
+      }
+
       syncPlayersAndScene();
 
       if (p.isTitleMode) {
@@ -815,9 +865,10 @@ export function VanViewport(props: VanViewportProps) {
           camPitch = nextClamped.pitch;
         }
 
-        // Camera strictly stays on the resolved safe anchor (never leaves van or enters furniture)
-        camera.position.set(activeAnchor.x, activeAnchor.y, activeAnchor.z);
-        camera.rotation.set(camPitch, camYaw, 0, 'YXZ');
+        // Camera strictly stays on the resolved safe anchor + subtle travel suspension motion (zero at rest)
+        const trv = travelRef.current;
+        camera.position.set(activeAnchor.x, activeAnchor.y + trv.suspensionBobY, activeAnchor.z);
+        camera.rotation.set(camPitch + trv.pitchImpulse, camYaw, trv.suspensionRollZ, 'YXZ');
       }
 
       // Smoothly move & animate characters (hide own rig in First-Person playing mode)
@@ -836,8 +887,28 @@ export function VanViewport(props: VanViewportProps) {
         entry.rig.root.visible = !(id === p.youId && !p.isTitleMode);
       }
 
-      vanCtrl.updateFrame(dt, elapsed);
+      vanCtrl.updateFrame(dt, elapsed, travelRef.current);
       renderer.render(vanCtrl.scene, camera);
+
+      // Throttled travel status updates to HUD (~6 Hz or immediately on phase/biome transition)
+      const trvNow = travelRef.current;
+      if (
+        p.onTravelUpdate &&
+        (trvNow.phase !== lastReportedPhase ||
+          trvNow.activeBiome !== lastReportedBiome ||
+          (trvNow.phase !== 'idle' && now - lastTravelReportAt > 160))
+      ) {
+        lastReportedPhase = trvNow.phase;
+        lastReportedBiome = trvNow.activeBiome;
+        lastTravelReportAt = now;
+        p.onTravelUpdate({
+          phase: trvNow.phase,
+          destination: trvNow.destination,
+          activeBiome: trvNow.activeBiome,
+          speedKmh: trvNow.speedKmh,
+          progress: trvNow.progress,
+        });
+      }
 
       // Update live YouTube TV 3D transform + real-time 3D occlusion mask
       const overlayEl = p.tvOverlayRef?.current;
@@ -895,6 +966,12 @@ export function VanViewport(props: VanViewportProps) {
         rootRef.current.dataset.povTransitioning = povTransitionRef.current.active ? 'true' : 'false';
         rootRef.current.dataset.environment = p.environmentPreset;
         rootRef.current.dataset.rainPreset = p.rainPreset;
+        rootRef.current.dataset.travelPhase = travelRef.current.phase;
+        rootRef.current.dataset.travelDest = travelRef.current.destination;
+        rootRef.current.dataset.travelBiome = travelRef.current.activeBiome;
+        rootRef.current.dataset.travelSpeed = String(travelRef.current.speedKmh);
+        rootRef.current.dataset.travelProgress = travelRef.current.progress.toFixed(3);
+        rootRef.current.dataset.travelScroll = travelRef.current.scrollDistance.toFixed(2);
         rootRef.current.dataset.softwareGl = isSoftwareGl ? 'true' : 'false';
         if (smoothedFps > 0) {
           rootRef.current.dataset.fps = String(smoothedFps);

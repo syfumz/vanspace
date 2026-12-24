@@ -10,6 +10,7 @@ import type {
   WindowState,
 } from '../shared/types';
 import { ENVIRONMENT_OPTIONS, RAIN_PRESETS } from '../shared/environment';
+import { getTravelStatusLabel, type TravelPhase } from '../shared/travelEngine';
 import { RADIO_STATIONS } from '../shared/validation';
 
 const ENV_ICONS: Record<EnvironmentPreset, typeof Mountain> = {
@@ -22,6 +23,8 @@ const ENV_ICONS: Record<EnvironmentPreset, typeof Mountain> = {
 
 interface AtmospherePanelProps {
   environmentPreset: EnvironmentPreset;
+  travelPhase?: TravelPhase;
+  travelDestination?: EnvironmentPreset;
   rainPreset: RainPreset;
   timeOfDay: TimeOfDay;
   lamp: LampState;
@@ -44,6 +47,8 @@ interface AtmospherePanelProps {
 
 export function AtmospherePanel({
   environmentPreset,
+  travelPhase = 'idle',
+  travelDestination,
   rainPreset,
   timeOfDay,
   lamp,
@@ -150,20 +155,26 @@ export function AtmospherePanel({
           </div>
         </section>
 
-        {/* Environment (Outdoor Scenery) */}
+        {/* Environment (Outdoor Scenery / Road-Trip Destinations) */}
         <section className="pt-3 border-t border-[#f6f0e8]/10 flex flex-col gap-2">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[#e8a468] flex items-center gap-1.5">
-              <Mountain className="w-3.5 h-3.5" /> Environment
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[#e8a468] flex items-center gap-1.5 shrink-0">
+              <Mountain className="w-3.5 h-3.5" /> Destination
             </span>
-            <span className="text-[10px] text-[#9c8c7c]">
-              {ENVIRONMENT_OPTIONS.find((e) => e.id === environmentPreset)?.label}
+            <span className="text-[10px] text-[#cbbdad] truncate">
+              {travelPhase !== 'idle' && travelDestination
+                ? getTravelStatusLabel(
+                    travelPhase,
+                    ENVIRONMENT_OPTIONS.find((e) => e.id === travelDestination)?.shortLabel ?? travelDestination,
+                    0,
+                  ).replace(/\s·\s0\skm\/j$/, '')
+                : ENVIRONMENT_OPTIONS.find((e) => e.id === environmentPreset)?.label}
             </span>
           </div>
           <div className="grid grid-cols-5 gap-1.5">
             {ENVIRONMENT_OPTIONS.map((env) => {
               const Icon = ENV_ICONS[env.id];
-              const active = environmentPreset === env.id;
+              const isDest = travelPhase !== 'idle' ? travelDestination === env.id : environmentPreset === env.id;
               return (
                 <button
                   key={env.id}
@@ -172,7 +183,7 @@ export function AtmospherePanel({
                   onClick={() => onChangeEnvironment(env.id)}
                   title={env.description}
                   className={`min-h-[50px] px-1 py-1.5 rounded-lg border flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${
-                    active
+                    isDest
                       ? 'bg-[#2c221b] border-[#d98a4e]/75 text-[#f6f0e8]'
                       : 'bg-[#211b17] border-[#f6f0e8]/8 text-[#a89886] hover:text-[#f6f0e8]'
                   }`}

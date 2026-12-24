@@ -11,6 +11,7 @@ import type {
   WindowState,
 } from '../shared/types';
 import { getRainPresetConfig } from '../shared/environment';
+import type { TravelState } from '../shared/travelEngine';
 import { createProceduralTextures, paintTvStandby, WindowGlassPainter } from './textures';
 import { buildOutdoorWorlds } from './outdoorWorlds';
 
@@ -33,7 +34,7 @@ export interface VanSceneController {
     screenVideoEl?: HTMLVideoElement | null;
     mediaImageEl?: HTMLImageElement | null;
   }) => void;
-  updateFrame: (dt: number, elapsed: number) => void;
+  updateFrame: (dt: number, elapsed: number, travel?: TravelState | null) => void;
   getTvScreenProjection: (
     camera: THREE.Camera,
     viewportWidth: number,
@@ -145,9 +146,38 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     metalness: 0.0,
   });
   const ceilingMat = new THREE.MeshStandardMaterial({
-    color: 0x2f241d,
-    roughness: 0.88,
+    color: 0xd0c6ba,
+    map: tex.headlinerMap,
+    roughness: 0.94,
     metalness: 0.0,
+  });
+  const dashPlasticMat = new THREE.MeshStandardMaterial({
+    color: 0x1b1d21,
+    roughness: 0.5,
+    metalness: 0.08,
+  });
+  const chromeMat = new THREE.MeshStandardMaterial({
+    color: 0xd0d5db,
+    roughness: 0.2,
+    metalness: 0.9,
+  });
+  const dashClusterMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: tex.dashClusterMap,
+    emissive: 0xffffff,
+    emissiveMap: tex.dashClusterMap,
+    emissiveIntensity: 0.92,
+    roughness: 0.16,
+    metalness: 0.05,
+  });
+  const infotainmentMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: tex.infotainmentMap,
+    emissive: 0xffffff,
+    emissiveMap: tex.infotainmentMap,
+    emissiveIntensity: 0.85,
+    roughness: 0.14,
+    metalness: 0.06,
   });
   const fabricMat = new THREE.MeshPhysicalMaterial({
     color: 0xbca995,
@@ -307,24 +337,57 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   rugMesh.receiveShadow = true;
   vanGroup.add(rugMesh);
 
-  // Ceiling with subtle curved ribs
+  // Ceiling with curved automotive cove bolsters & arched walnut roof ribs
   const ceiling = new THREE.Mesh(new THREE.BoxGeometry(4.62, 0.1, 2.54), ceilingMat);
   ceiling.position.set(0.1, 2.09, 0);
   vanGroup.add(ceiling);
 
+  // Curved-feel chamfered upper side-wall-to-headliner automotive cove bolsters (watertight)
+  const coveL = new THREE.Mesh(new THREE.BoxGeometry(4.52, 0.24, 0.22), ceilingMat);
+  coveL.position.set(0.08, 1.98, -1.15);
+  coveL.rotation.x = Math.PI / 4;
+  vanGroup.add(coveL);
+  const coveR = new THREE.Mesh(new THREE.BoxGeometry(4.52, 0.24, 0.22), ceilingMat);
+  coveR.position.set(0.08, 1.98, 1.15);
+  coveR.rotation.x = -Math.PI / 4;
+  vanGroup.add(coveR);
+
+  // Arched walnut camper roof ribs spanning cabin width
   for (let i = -3; i <= 3; i++) {
-    const rib = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.055, 2.42), walnutMat);
-    rib.position.set(i * 0.62, 2.02, 0);
+    const ribX = i * 0.62;
+    const rib = new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.052, 2.16), walnutMat);
+    rib.position.set(ribX, 2.02, 0);
     vanGroup.add(rib);
+    [-1, 1].forEach((side) => {
+      const shoulder = new THREE.Mesh(new THREE.BoxGeometry(0.054, 0.048, 0.24), walnutMat);
+      shoulder.position.set(ribX, 1.96, side * 1.11);
+      shoulder.rotation.x = side * 0.42;
+      vanGroup.add(shoulder);
+    });
   }
 
   // Warm recessed ceiling LED cove strips
-  const coveStripL = new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.018, 0.03), lampGlowMat);
-  coveStripL.position.set(0.0, 2.035, -1.04);
+  const coveStripL = new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.018, 0.028), lampGlowMat);
+  coveStripL.position.set(-0.08, 2.015, -1.01);
   vanGroup.add(coveStripL);
-  const coveStripR = new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.018, 0.03), lampGlowMat);
-  coveStripR.position.set(0.0, 2.035, 1.04);
+  const coveStripR = new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.018, 0.028), lampGlowMat);
+  coveStripR.position.set(-0.08, 2.015, 1.01);
   vanGroup.add(coveStripR);
+
+  // Overhead curved camper storage cabinets (rear-left above sofa sightline)
+  const overheadCab = new THREE.Group();
+  overheadCab.position.set(-0.92, 1.88, -1.02);
+  const cabBody = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.24, 0.34), walnutMat);
+  overheadCab.add(cabBody);
+  [-0.48, 0.0, 0.48].forEach((cx) => {
+    const door = new THREE.Mesh(new THREE.BoxGeometry(0.47, 0.2, 0.022), ceilingMat);
+    door.position.set(cx, 0, 0.175);
+    overheadCab.add(door);
+    const latch = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.018, 0.024), brushedSteelMat);
+    latch.position.set(cx, -0.055, 0.188);
+    overheadCab.add(latch);
+  });
+  vanGroup.add(overheadCab);
 
   // Rear bulkhead wall (X = -2.15) with acoustic slats
   const rearWall = new THREE.Mesh(new THREE.BoxGeometry(0.12, 2.18, 2.56), slatMat);
@@ -367,17 +430,65 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   rearFrame.add(artMesh);
   vanGroup.add(rearFrame);
 
-  // TV / Right Wall (Z = +1.22) — acoustic slats + lower walnut wainscoting
-  const tvWall = new THREE.Mesh(new THREE.BoxGeometry(4.6, 2.18, 0.1), plasterWallMat);
-  tvWall.position.set(0.1, 1.04, 1.24);
-  tvWall.receiveShadow = true;
-  vanGroup.add(tvWall);
+  // TV / Right Wall (Z = +1.24) — solid rear TV wall + wide right-side forward window (X = +0.64..+2.06)
+  const tvWallRear = new THREE.Mesh(new THREE.BoxGeometry(2.84, 2.18, 0.1), plasterWallMat);
+  tvWallRear.position.set(-0.78, 1.04, 1.24);
+  tvWallRear.receiveShadow = true;
+  vanGroup.add(tvWallRear);
 
-  const tvSlatPanel = new THREE.Mesh(new THREE.BoxGeometry(2.4, 1.4, 0.03), slatMat);
-  tvSlatPanel.position.set(-0.2, 1.22, 1.18);
+  const rightWinBot = new THREE.Mesh(new THREE.BoxGeometry(1.74, 0.86, 0.1), plasterWallMat);
+  rightWinBot.position.set(1.51, 0.43, 1.24);
+  vanGroup.add(rightWinBot);
+
+  const rightWinTop = new THREE.Mesh(new THREE.BoxGeometry(1.74, 0.36, 0.1), plasterWallMat);
+  rightWinTop.position.set(1.51, 1.94, 1.24);
+  vanGroup.add(rightWinTop);
+
+  const rightWinPillarF = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.94, 0.12), plasterWallMat);
+  rightWinPillarF.position.set(2.22, 1.31, 1.24);
+  vanGroup.add(rightWinPillarF);
+
+  // Right-side forward window frame, sill & clear optical glass
+  const rWinW = 1.42;
+  const rWinH = 0.9;
+  const rightWinGroup = new THREE.Group();
+  rightWinGroup.position.set(1.35, 1.31, 1.22);
+  vanGroup.add(rightWinGroup);
+  const rSill = new THREE.Mesh(new THREE.BoxGeometry(rWinW + 0.1, 0.044, 0.18), walnutMat);
+  rSill.position.set(0, -rWinH / 2 - 0.015, -0.04);
+  rightWinGroup.add(rSill);
+  const rFrameT = new THREE.Mesh(new THREE.BoxGeometry(rWinW + 0.06, 0.042, 0.08), glassFrameMat);
+  rFrameT.position.set(0, rWinH / 2 + 0.01, 0);
+  rightWinGroup.add(rFrameT);
+  const rFrameB = rFrameT.clone();
+  rFrameB.position.set(0, -rWinH / 2 + 0.008, 0);
+  rightWinGroup.add(rFrameB);
+  [-rWinW / 2, 0.18, rWinW / 2].forEach((mx) => {
+    const mull = new THREE.Mesh(new THREE.BoxGeometry(mx === 0.18 ? 0.024 : 0.044, rWinH, 0.075), glassFrameMat);
+    mull.position.set(mx, 0, 0);
+    rightWinGroup.add(mull);
+  });
+  const sideGlassMat = new THREE.MeshPhysicalMaterial({
+    color: 0xdcebf6,
+    roughness: 0.06,
+    metalness: 0.04,
+    transparent: true,
+    opacity: isSoftwareGl ? 0.09 : 0.08,
+    depthWrite: false,
+    clearcoat: 1.0,
+    side: THREE.DoubleSide,
+  });
+  const rGlass = new THREE.Mesh(new THREE.PlaneGeometry(rWinW, rWinH), sideGlassMat);
+  rGlass.rotation.y = Math.PI;
+  rGlass.renderOrder = 2;
+  rightWinGroup.add(rGlass);
+
+  // Trim slat panel neatly framing the Smart TV without touching the right forward window
+  const tvSlatPanel = new THREE.Mesh(new THREE.BoxGeometry(1.62, 1.44, 0.03), slatMat);
+  tvSlatPanel.position.set(-0.25, 1.24, 1.18);
   vanGroup.add(tvSlatPanel);
 
-  // Window / Left Wall (Z = -1.22) — solid frame around HUGE panoramic window
+  // Window / Left Wall (Z = -1.22) — panoramic lounge window + front-left cab quarter window
   const winWallBottom = new THREE.Mesh(new THREE.BoxGeometry(4.6, 0.68, 0.14), plasterWallMat);
   winWallBottom.position.set(0.1, 0.34, -1.22);
   vanGroup.add(winWallBottom);
@@ -390,39 +501,242 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   winWallRear.position.set(-1.74, 1.25, -1.22);
   vanGroup.add(winWallRear);
 
-  const winWallFront = new THREE.Mesh(new THREE.BoxGeometry(1.12, 1.2, 0.14), plasterWallMat);
-  winWallFront.position.set(1.86, 1.25, -1.22);
-  vanGroup.add(winWallFront);
+  // B-pillar separating lounge panoramic window from cab side window
+  const leftBPillar = new THREE.Mesh(new THREE.BoxGeometry(0.24, 1.2, 0.14), plasterWallMat);
+  leftBPillar.position.set(1.42, 1.25, -1.22);
+  vanGroup.add(leftBPillar);
 
-  // Front windshield / cab frame (X = +2.35)
-  const dashLower = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.88, 2.48), matteBlackMat);
-  dashLower.position.set(2.26, 0.44, 0);
-  vanGroup.add(dashLower);
+  const leftCabBot = new THREE.Mesh(new THREE.BoxGeometry(0.94, 0.2, 0.14), plasterWallMat);
+  leftCabBot.position.set(1.98, 0.76, -1.22);
+  vanGroup.add(leftCabBot);
 
-  const dashTop = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.08, 2.46), leatherMat);
-  dashTop.position.set(2.24, 0.9, 0);
-  vanGroup.add(dashTop);
+  const leftCabPillarF = new THREE.Mesh(new THREE.BoxGeometry(0.24, 1.1, 0.14), plasterWallMat);
+  leftCabPillarF.position.set(2.3, 1.32, -1.22);
+  vanGroup.add(leftCabPillarF);
 
-  const pillarL = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.25, 0.14), plasterWallMat);
+  const leftCabGlass = new THREE.Mesh(new THREE.PlaneGeometry(0.68, 0.9), sideGlassMat);
+  leftCabGlass.position.set(1.86, 1.31, -1.22);
+  leftCabGlass.renderOrder = 2;
+  vanGroup.add(leftCabGlass);
+  const leftCabFrameBot = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.04, 0.08), glassFrameMat);
+  leftCabFrameBot.position.set(1.86, 0.86, -1.22);
+  vanGroup.add(leftCabFrameBot);
+
+  // --- MODERN CAMPER VAN COCKPIT, DASHBOARD & WIDE FRONT WINDSHIELD (X = +2.02..+2.48) ---
+  const dashGroup = new THREE.Group();
+  dashGroup.name = 'CockpitDashboard';
+  vanGroup.add(dashGroup);
+
+  // Main contoured lower dash body (strictly below Y = 0.85 so windshield stays HUGE & unobstructed!)
+  const dashLower = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.82, 2.46), dashPlasticMat);
+  dashLower.position.set(2.25, 0.41, 0);
+  dashGroup.add(dashLower);
+
+  // Upper leather dash cowl pad curving gently along windshield base
+  const dashTop = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.075, 2.44), leatherMat);
+  dashTop.position.set(2.23, 0.84, 0);
+  dashGroup.add(dashTop);
+
+  // Subtle exterior hood edge visible just past bottom of windshield for real vehicle depth
+  const hoodEdge = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.08, 2.38), matteBlackMat);
+  hoodEdge.position.set(2.82, 0.72, 0);
+  hoodEdge.rotation.z = -0.11;
+  dashGroup.add(hoodEdge);
+
+  // Center dash console & cupholders tray
+  const centerConsole = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.34, 0.42), dashPlasticMat);
+  centerConsole.position.set(1.98, 0.56, 0.12);
+  dashGroup.add(centerConsole);
+  [0.02, 0.2].forEach((cz) => {
+    const cupRim = new THREE.Mesh(new THREE.TorusGeometry(0.045, 0.006, 8, 18), chromeMat);
+    cupRim.rotation.x = Math.PI / 2;
+    cupRim.position.set(1.94, 0.735, cz);
+    dashGroup.add(cupRim);
+  });
+
+  // Brushed aluminum horizontal accent trim bar across dashboard
+  const dashTrim = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.024, 2.28), brushedSteelMat);
+  dashTrim.position.set(1.97, 0.73, 0);
+  dashGroup.add(dashTrim);
+
+  // Passenger glovebox seam panel + chrome latch
+  const gloveSeam = new THREE.Mesh(new THREE.BoxGeometry(0.016, 0.22, 0.62), matteBlackMat);
+  gloveSeam.position.set(1.975, 0.56, -0.58);
+  dashGroup.add(gloveSeam);
+  const gloveHandle = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.02, 0.11), chromeMat);
+  gloveHandle.position.set(1.964, 0.62, -0.44);
+  dashGroup.add(gloveHandle);
+
+  // 4 AC Air Vents with metallic louver slats
+  [-0.92, -0.02, 0.28, 0.96].forEach((vz) => {
+    const vent = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.072, 0.14), matteBlackMat);
+    vent.position.set(1.97, 0.79, vz);
+    dashGroup.add(vent);
+    [-0.018, 0.0, 0.018].forEach((vy) => {
+      const fin = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.006, 0.12), chromeMat);
+      fin.position.set(1.966, 0.79 + vy, vz);
+      dashGroup.add(fin);
+    });
+  });
+
+  // Digital Instrument Cluster inside hooded binnacle behind steering wheel
+  const clusterHood = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.16, 0.42), dashPlasticMat);
+  clusterHood.position.set(2.04, 0.92, 0.68);
+  dashGroup.add(clusterHood);
+  const clusterScreen = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.12), dashClusterMat);
+  clusterScreen.position.set(1.965, 0.915, 0.68);
+  clusterScreen.rotation.y = -Math.PI / 2;
+  dashGroup.add(clusterScreen);
+
+  // Floating Center Infotainment Navigation Display (single group so housing never clips screen)
+  const infoGroup = new THREE.Group();
+  infoGroup.position.set(1.94, 0.96, 0.13);
+  infoGroup.rotation.z = -0.14; // tilts top edge gently forward toward windshield
+  dashGroup.add(infoGroup);
+
+  const infoPedestal = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.14, 0.12), matteBlackMat);
+  infoPedestal.position.set(0.018, -0.11, 0);
+  infoGroup.add(infoPedestal);
+
+  const infoHousing = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.19, 0.34), matteBlackMat);
+  infoHousing.position.set(0.0, 0, 0);
+  infoGroup.add(infoHousing);
+
+  // Slim metallic outer bezel trim strictly recessed behind screen plane
+  const infoTrim = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.198, 0.348), brushedSteelMat);
+  infoTrim.position.set(0.004, 0, 0);
+  infoGroup.add(infoTrim);
+
+  // Full unobstructed glowing navigation screen flush in front of housing facing cabin (-X)
+  const infoScreen = new THREE.Mesh(new THREE.PlaneGeometry(0.312, 0.168), infotainmentMat);
+  infoScreen.position.set(-0.015, 0, 0);
+  infoScreen.rotation.y = -Math.PI / 2;
+  infoGroup.add(infoScreen);
+
+  // Sculpted Steering Wheel & Stalks (driver side Z = +0.68)
+  const steerCol = new THREE.Mesh(new THREE.CylinderGeometry(0.038, 0.046, 0.28, 12), dashPlasticMat);
+  steerCol.rotation.z = Math.PI * 0.36;
+  steerCol.position.set(1.94, 0.88, 0.68);
+  dashGroup.add(steerCol);
+  const steerGroup = new THREE.Group();
+  steerGroup.position.set(1.83, 0.94, 0.68);
+  steerGroup.rotation.z = -0.34;
+  dashGroup.add(steerGroup);
+  const steerRim = new THREE.Mesh(new THREE.TorusGeometry(0.175, 0.022, 12, 28), leatherMat);
+  steerRim.rotation.y = Math.PI / 2;
+  steerGroup.add(steerRim);
+  const steerHub = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.062, 0.045, 16), dashPlasticMat);
+  steerHub.rotation.z = Math.PI / 2;
+  steerGroup.add(steerHub);
+  const steerBadge = new THREE.Mesh(new THREE.CircleGeometry(0.018, 12), chromeMat);
+  steerBadge.position.x = -0.024;
+  steerBadge.rotation.y = -Math.PI / 2;
+  steerGroup.add(steerBadge);
+  [0, -Math.PI * 0.5, Math.PI * 0.5].forEach((ang) => {
+    const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.12, 0.028), chromeMat);
+    spoke.rotation.x = ang;
+    spoke.position.set(-0.008, Math.cos(ang) * -0.085, Math.sin(ang) * 0.085);
+    steerGroup.add(spoke);
+  });
+
+  // Angled A-pillars, header bar, sun visors & rearview mirror framing the wide front windshield
+  const pillarL = new THREE.Mesh(new THREE.BoxGeometry(0.13, 1.32, 0.12), ceilingMat);
   pillarL.position.set(2.34, 1.48, -1.16);
-  pillarL.rotation.z = 0.18;
+  pillarL.rotation.z = 0.22;
   vanGroup.add(pillarL);
 
-  const pillarR = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.25, 0.14), plasterWallMat);
+  const pillarR = new THREE.Mesh(new THREE.BoxGeometry(0.13, 1.32, 0.12), ceilingMat);
   pillarR.position.set(2.34, 1.48, 1.16);
-  pillarR.rotation.z = 0.18;
+  pillarR.rotation.z = 0.22;
   vanGroup.add(pillarR);
 
-  // Steering wheel on driver side
-  const steerCol = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.036, 0.28, 10), matteBlackMat);
-  steerCol.rotation.z = Math.PI * 0.36;
-  steerCol.position.set(1.94, 0.94, 0.68);
-  vanGroup.add(steerCol);
-  const steerWheel = new THREE.Mesh(new THREE.TorusGeometry(0.17, 0.02, 10, 24), leatherMat);
-  steerWheel.rotation.y = Math.PI / 2;
-  steerWheel.rotation.x = 0.28;
-  steerWheel.position.set(1.82, 0.99, 0.68);
-  vanGroup.add(steerWheel);
+  const windshieldHeader = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.16, 2.48), ceilingMat);
+  windshieldHeader.position.set(2.26, 1.98, 0);
+  vanGroup.add(windshieldHeader);
+
+  // Subtle folded sun visors
+  [-0.58, 0.58].forEach((vz) => {
+    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.028, 0.54), dashPlasticMat);
+    visor.position.set(2.2, 1.88, vz);
+    visor.rotation.z = -0.18;
+    vanGroup.add(visor);
+  });
+
+  // Interior Rearview Mirror mounted high on windshield stalk
+  const mirrorStalk = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.01, 0.14, 8), matteBlackMat);
+  mirrorStalk.position.set(2.22, 1.83, 0);
+  mirrorStalk.rotation.z = 0.26;
+  vanGroup.add(mirrorStalk);
+  const mirrorCase = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.072, 0.24), matteBlackMat);
+  mirrorCase.position.set(2.18, 1.75, 0);
+  vanGroup.add(mirrorCase);
+
+  // Grab handles on A-pillars & left B-pillar
+  [-1, 1].forEach((side) => {
+    const handle = new THREE.Mesh(new THREE.TorusGeometry(0.085, 0.012, 8, 14, Math.PI), dashPlasticMat);
+    handle.position.set(2.17, 1.44, side * 1.09);
+    handle.rotation.y = side * (Math.PI / 2);
+    handle.rotation.z = -Math.PI * 0.5;
+    vanGroup.add(handle);
+  });
+
+  // Wide crystal-clear front windshield glass pane
+  const windshieldMat = new THREE.MeshPhysicalMaterial({
+    color: 0xeaf4ff,
+    roughness: 0.05,
+    metalness: 0.04,
+    transparent: true,
+    opacity: isSoftwareGl ? 0.06 : 0.055,
+    depthWrite: false,
+    clearcoat: 1.0,
+    side: THREE.DoubleSide,
+  });
+  const windshieldPane = new THREE.Mesh(new THREE.PlaneGeometry(2.36, 1.12), windshieldMat);
+  windshieldPane.position.set(2.35, 1.38, 0);
+  windshieldPane.rotation.order = 'YXZ';
+  windshieldPane.rotation.y = -Math.PI / 2;
+  windshieldPane.rotation.x = 0.2;
+  windshieldPane.renderOrder = 2;
+  vanGroup.add(windshieldPane);
+
+  // Dual Synchronized Articulated Windshield Wipers (anchored cleanly to lower cowl, never cross!)
+  const wiperPivots: THREE.Group[] = [];
+  [-0.52, 0.42].forEach((wz) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(2.43, 0.87, wz);
+    pivot.rotation.order = 'YXZ';
+    pivot.rotation.y = Math.PI / 2; // local +X -> world -Z, local +Y -> up along glass
+    pivot.rotation.x = -0.19;       // hugs sloped windshield glass plane
+    pivot.rotation.z = 1.38;        // parked neatly flat along lower cowl
+
+    // Rubber cowl pivot cap seated firmly on windshield base
+    const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.03, 0.036, 12), matteBlackMat);
+    cap.rotation.x = Math.PI / 2;
+    cap.position.set(0, 0, 0.012);
+    pivot.add(cap);
+
+    // Continuous lower arm shaft extending straight upward from pivot hub
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.015, 0.34, 0.012), matteBlackMat);
+    arm.position.set(0, 0.17, 0.02);
+    pivot.add(arm);
+
+    // Metallic connector knuckle joining arm tip to wiper blade center
+    const knuckle = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.034, 0.02), brushedSteelMat);
+    knuckle.position.set(0, 0.34, 0.022);
+    pivot.add(knuckle);
+
+    // Collinear flat squeegee rubber blade centered on the knuckle (realistic automotive profile)
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.46, 0.014), matteBlackMat);
+    blade.position.set(0, 0.34, 0.027);
+    pivot.add(blade);
+
+    const spoiler = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.44, 0.008), dashPlasticMat);
+    spoiler.position.set(0.006, 0.34, 0.034);
+    pivot.add(spoiler);
+
+    vanGroup.add(pivot);
+    wiperPivots.push(pivot);
+  });
 
   // --- PANORAMIC INTERACTIVE WINDOW ---
   const windowGroup = new THREE.Group();
@@ -648,44 +962,155 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   registerInteractable(sofaHit, 'sofa', 'Sofa · Click to sit / stand');
   sofaGroup.add(sofaHit);
 
-  // --- PASSENGER & DRIVER CAPTAIN SEATS ---
-  function buildCaptainSeat(x: number, z: number, rotY: number) {
+  // --- ERGONOMIC CONTOURED CAPTAIN SEATS (tapered bucket profile, bolsters, headrest & rear trim shell) ---
+  function makeTaperedSeatBackGeo(bottomW: number, topW: number, height: number, depth: number) {
+    const s = new THREE.Shape();
+    const bw = bottomW / 2;
+    const tw = topW / 2;
+    const h = height / 2;
+    s.moveTo(-bw * 0.82, -h);
+    s.quadraticCurveTo(0, -h - 0.025, bw * 0.82, -h);
+    s.quadraticCurveTo(bw, -h + 0.03, bw, -h + 0.14);
+    // Gentle ergonomic waist pinch & shoulder sweep
+    s.bezierCurveTo(bw * 1.03, -h * 0.15, tw * 1.08, h * 0.55, tw, h - 0.06);
+    s.quadraticCurveTo(tw * 0.72, h + 0.02, 0, h + 0.03);
+    s.quadraticCurveTo(-tw * 0.72, h + 0.02, -tw, h - 0.06);
+    s.bezierCurveTo(-tw * 1.08, h * 0.55, -bw * 1.03, -h * 0.15, -bw, -h + 0.14);
+    s.quadraticCurveTo(-bw, -h + 0.03, -bw * 0.82, -h);
+    const geo = new THREE.ExtrudeGeometry(s, {
+      depth,
+      bevelEnabled: true,
+      bevelThickness: 0.028,
+      bevelSize: 0.022,
+      bevelSegments: 3,
+      curveSegments: 10,
+    });
+    geo.center();
+    return geo;
+  }
+
+  const capSeatCushGeo = makeCushionGeo(0.45, 0.44, 0.075, 0.05);
+  capSeatCushGeo.rotateX(-Math.PI / 2);
+  const capBackLowGeo = makeTaperedSeatBackGeo(0.44, 0.34, 0.48, 0.075);
+  const capBackHighGeo = makeTaperedSeatBackGeo(0.44, 0.34, 0.54, 0.075);
+  const capLumbarGeo = makeCushionGeo(0.32, 0.14, 0.032, 0.045);
+  const capBolsterGeo = makeCushionGeo(0.085, 0.36, 0.07, 0.035);
+  const capThighGeo = makeCushionGeo(0.085, 0.39, 0.06, 0.035);
+  capThighGeo.rotateX(-Math.PI / 2);
+  const capHeadrestGeo = makeCushionGeo(0.24, 0.14, 0.062, 0.05);
+  const capArmPadGeo = makeCushionGeo(0.058, 0.29, 0.032, 0.024);
+  capArmPadGeo.rotateX(-Math.PI / 2);
+  const capShellGeo = makeTaperedSeatBackGeo(0.38, 0.29, 0.41, 0.018);
+
+  function buildCaptainSeat(x: number, z: number, rotY: number, lowHeadrest: boolean) {
     const seat = new THREE.Group();
     seat.position.set(x, 0, z);
     seat.rotation.y = rotY;
-    const ped = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.14, 0.38, 12), matteBlackMat);
+
+    // Swivel pedestal & mounting collar
+    const floorFlange = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.2, 0.025, 16), dashPlasticMat);
+    floorFlange.position.y = 0.012;
+    seat.add(floorFlange);
+    const ped = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.12, 0.35, 14), matteBlackMat);
     ped.position.y = 0.19;
     seat.add(ped);
-    const base = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.11, 0.48), leatherMat);
-    base.position.y = 0.42;
+    const swivelCollar = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.11, 0.04, 14), brushedSteelMat);
+    swivelCollar.position.y = 0.34;
+    seat.add(swivelCollar);
+
+    // Sculpted seat base cushion + angled thigh side bolsters
+    const base = new THREE.Mesh(capSeatCushGeo, leatherMat);
+    base.position.set(0, 0.4, 0.02);
     base.castShadow = true;
     seat.add(base);
-    const back = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.62, 0.12), leatherMat);
-    back.position.set(0, 0.74, -0.2);
-    back.rotation.x = -0.14;
+    [-0.205, 0.205].forEach((bx, idx) => {
+      const thigh = new THREE.Mesh(capThighGeo, leatherMat);
+      thigh.position.set(bx, 0.435, 0.015);
+      thigh.rotation.z = idx === 0 ? -0.34 : 0.34;
+      seat.add(thigh);
+    });
+
+    // Contoured reclining backrest assembly
+    const backGroup = new THREE.Group();
+    backGroup.position.set(0, 0.44, -0.17);
+    backGroup.rotation.x = -0.15;
+    seat.add(backGroup);
+
+    const backH = lowHeadrest ? 0.48 : 0.54;
+    const back = new THREE.Mesh(lowHeadrest ? capBackLowGeo : capBackHighGeo, leatherMat);
+    back.position.set(0, backH / 2 + 0.01, 0);
     back.castShadow = true;
     registerOccluder(back);
-    seat.add(back);
-    const headRest = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.16, 0.09), leatherMat);
-    headRest.position.set(0, 1.12, -0.25);
-    registerOccluder(headRest);
-    seat.add(headRest);
-    [-1, 1].forEach((s) => {
-      const arm = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.055, 0.32), matteBlackMat);
-      arm.position.set(s * 0.26, 0.62, -0.02);
-      seat.add(arm);
+    backGroup.add(back);
+
+    // Ergonomic lumbar bolster pad facing occupant (+Z)
+    const lumbar = new THREE.Mesh(capLumbarGeo, leatherMat);
+    lumbar.position.set(0, 0.15, 0.046);
+    backGroup.add(lumbar);
+
+    // Sculpted torso side bolsters cradling occupant
+    [-0.195, 0.195].forEach((bx, idx) => {
+      const bolster = new THREE.Mesh(capBolsterGeo, leatherMat);
+      bolster.position.set(bx, backH * 0.46, 0.036);
+      bolster.rotation.y = idx === 0 ? 0.38 : -0.38;
+      bolster.rotation.z = idx === 0 ? 0.06 : -0.06;
+      backGroup.add(bolster);
     });
+
+    // Rear molded automotive hard-shell backing + subtle map pocket lip (facing cabin interior!)
+    const rearShell = new THREE.Mesh(capShellGeo, dashPlasticMat);
+    rearShell.position.set(0, backH * 0.46, -0.056);
+    backGroup.add(rearShell);
+    const pocketBar = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.018, 0.022), brushedSteelMat);
+    pocketBar.position.set(0, backH * 0.34, -0.088);
+    backGroup.add(pocketBar);
+
+    // Subtle leather stitch trim piping along both upper shoulders
+    [-0.11, 0.11].forEach((px) => {
+      const stitch = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, backH * 0.72, 6), seamCordMat);
+      stitch.position.set(px, backH * 0.5, 0.058);
+      backGroup.add(stitch);
+    });
+
+    // Twin chrome headrest mounting rods + collar bezels + sculpted curved headrest
+    const hrLocalY = backH + (lowHeadrest ? 0.085 : 0.11);
+    [-0.065, 0.065].forEach((hx) => {
+      const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.02, 0.018, 10), matteBlackMat);
+      collar.position.set(hx, backH + 0.032, -0.004);
+      backGroup.add(collar);
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.12, 10), chromeMat);
+      post.position.set(hx, hrLocalY - 0.05, -0.004);
+      backGroup.add(post);
+    });
+    const headRest = new THREE.Mesh(capHeadrestGeo, leatherMat);
+    headRest.position.set(0, hrLocalY + 0.02, 0.018);
+    headRest.rotation.x = 0.18; // gentle forward ergonomic tilt
+    registerOccluder(headRest);
+    backGroup.add(headRest);
+
+    // Rounded padded armrests with chrome pivot caps
+    [-1, 1].forEach((s) => {
+      const armPad = new THREE.Mesh(capArmPadGeo, leatherMat);
+      armPad.position.set(s * 0.275, 0.61, 0.02);
+      seat.add(armPad);
+      const armCap = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 0.028, 12), chromeMat);
+      armCap.rotation.z = Math.PI / 2;
+      armCap.position.set(s * 0.258, 0.608, -0.1);
+      seat.add(armCap);
+    });
+
     const hit = new THREE.Mesh(
-      new THREE.BoxGeometry(0.56, 1.2, 0.56),
+      new THREE.BoxGeometry(0.56, 1.15, 0.56),
       new THREE.MeshBasicMaterial({ visible: false }),
     );
-    hit.position.y = 0.62;
+    hit.position.y = 0.58;
     registerInteractable(hit, 'passengerSeat', 'Passenger Seat · Click to sit');
     seat.add(hit);
     vanGroup.add(seat);
   }
-  buildCaptainSeat(1.52, -0.15, -Math.PI * 0.62);
-  buildCaptainSeat(1.52, 0.68, -Math.PI * 0.72);
+  // Both front captain seats face forward (+X) toward the windshield & highway
+  buildCaptainSeat(1.52, -0.34, Math.PI * 0.5, true);
+  buildCaptainSeat(1.52, 0.68, Math.PI * 0.5, false);
 
   // --- WALNUT WOOD TABLE + INTERACTIVE DECOR ---
   const tableGroup = new THREE.Group();
@@ -1186,8 +1611,19 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     }
   }
 
-  function updateFrame(dt: number, elapsed: number) {
-    const outRes = outdoorWorld.updateFrame(dt, elapsed);
+  let wiperPhase = 0;
+
+  function updateFrame(dt: number, elapsed: number, travel?: TravelState | null) {
+    const outRes = outdoorWorld.updateFrame(dt, elapsed, travel);
+    const pal = outRes.skyPalette;
+    (scene.background as THREE.Color).setHex(pal.fog);
+    (scene.fog as THREE.FogExp2).color.setHex(pal.fog);
+    (scene.fog as THREE.FogExp2).density = outRes.effectiveFogDensity;
+    baseHemiInt = pal.hemiInt;
+    baseKeyInt = pal.keyInt;
+    hemiLight.color.setHex(pal.hemiSky);
+    hemiLight.groundColor.setHex(pal.hemiGround);
+    outdoorKey.color.setHex(pal.keyColor);
 
     // Smooth storm lightning exterior illumination boost + delayed thunder sound
     if (outRes.lightningBoost > 0.01) {
@@ -1200,6 +1636,23 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     }
     if (outRes.thunderDelayMs !== null && thunderHandler) {
       thunderHandler(outRes.thunderDelayMs);
+    }
+
+    // Animated dual parallel windshield wipers sweeping cleanly without crossing
+    const rainAmt = curWindow.rainIntensity;
+    if (rainAmt > 0.06) {
+      const travelBoost = travel && travel.speedMps > 0.5 ? 1 + (travel.speedMps / 16.2) * 0.45 : 1;
+      const wiperRate = (1.35 + rainAmt * 2.35) * travelBoost;
+      wiperPhase += dt * wiperRate;
+      const angle = 1.38 - (Math.sin(wiperPhase) * 0.5 + 0.5) * 1.14; // parks flat at 1.38 -> sweeps up to 0.24
+      for (const wp of wiperPivots) {
+        wp.rotation.z = angle;
+      }
+    } else {
+      // Gently park both wipers neatly flat along the lower cowl edge
+      for (const wp of wiperPivots) {
+        wp.rotation.z += (1.38 - wp.rotation.z) * Math.min(1, dt * 6);
+      }
     }
 
     // Subtle candle flicker

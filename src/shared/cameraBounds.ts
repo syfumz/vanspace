@@ -51,8 +51,8 @@ export const VAN_FURNITURE_OBSTACLES: Aabb3[] = [
   { id: 'table_top', minX: -0.5, maxX: 0.5, minY: 0.63, maxY: 0.74, minZ: -0.3, maxZ: 0.26 },
   // TV console cabinet + radio/speakers lower shelf
   { id: 'tv_console', minX: -1.1, maxX: 0.74, minY: 0, maxY: 0.46, minZ: 0.8, maxZ: 1.18 },
-  // Front cab dashboard lower slope
-  { id: 'front_dash', minX: 1.94, maxX: 2.45, minY: 0, maxY: 0.96, minZ: -1.2, maxZ: 1.2 },
+  // Front cab dashboard lower slope (sleeker contour keeping wide windshield open)
+  { id: 'front_dash', minX: 2.02, maxX: 2.52, minY: 0, maxY: 0.88, minZ: -1.2, maxZ: 1.2 },
   // Wall-mounted TV backing plate
   { id: 'tv_body', minX: -0.82, maxX: 0.46, minY: 0.86, maxY: 1.62, minZ: 1.09, maxZ: 1.2 },
 ];
@@ -63,25 +63,25 @@ export const PITCH_MAX = 1.18;  // ~+67 deg up
 // Strict Look-Only First-Person bounds (keeps view naturally inside interior walls/floor/ceiling)
 export const LOOK_PITCH_MIN = -0.78; // ~-45 deg down
 export const LOOK_PITCH_MAX = 0.72;  // ~+41 deg up
-export const LOOK_YAW_OFFSET_LIMIT = 2.05; // ~±117 deg around default view
+export const LOOK_YAW_OFFSET_LIMIT = 2.25; // ~±129 deg so windshield, side windows & TV are all reachable
 
 /**
  * Single fixed comfortable First-Person eye anchor inside the van interior.
- * Clear of walls, ceiling, floor, sofa back, table, pendant lamp, and captain seats.
+ * Framed down the camper van center aisle looking forward through the wide windshield & highway.
  */
 export const FIXED_CAMERA_ANCHOR: Vec3 = {
-  x: 0.86,
-  y: 1.28,
-  z: -0.32,
+  x: 0.24,
+  y: 1.32,
+  z: 0.08,
 };
 
 /**
- * Default lounge direction framing the rainy panoramic window, sofa, table, lantern, lamp, and slat wall.
+ * Default scenic direction framing the cockpit dashboard, steering wheel, side windows, and road ahead.
  */
 export const DEFAULT_VIEW_TARGET: Vec3 = {
-  x: -0.38,
-  y: 1.06,
-  z: -0.22,
+  x: 12.0,
+  y: 0.92,
+  z: -0.18,
 };
 
 /**
@@ -121,7 +121,7 @@ export const POV_PRESETS: Record<PovPresetId, PovPreset> = {
     id: 'default',
     label: 'Reset View',
     shortLabel: 'Reset',
-    description: 'Initial balanced lounge view inside the van',
+    description: 'Balanced cabin view looking forward through the wide windshield',
     position: { ...FIXED_CAMERA_ANCHOR },
     target: { ...DEFAULT_VIEW_TARGET },
     yawOffsetLimit: LOOK_YAW_OFFSET_LIMIT,
@@ -132,10 +132,10 @@ export const POV_PRESETS: Record<PovPresetId, PovPreset> = {
     id: 'sofa',
     label: 'Sofa',
     shortLabel: 'Sofa',
-    description: 'Seated on the center sofa overlooking the table, TV, and cabin',
+    description: 'Seated on the center sofa overlooking the table, TV, and front road',
     position: { x: -0.05, y: 1.04, z: -0.62 },
-    target: { x: -0.06, y: 0.96, z: 0.92 },
-    yawOffsetLimit: 2.05,
+    target: { x: 0.42, y: 0.98, z: 0.92 },
+    yawOffsetLimit: 2.25,
     pitchMin: -0.68,
     pitchMax: 0.74,
   },
@@ -143,10 +143,10 @@ export const POV_PRESETS: Record<PovPresetId, PovPreset> = {
     id: 'bed',
     label: 'Bed',
     shortLabel: 'Bed',
-    description: 'Reclined low on the lounge daybed gazing across the ceiling & window',
+    description: 'Reclined low on the lounge daybed gazing across the ceiling & windshield',
     position: { x: -0.78, y: 0.72, z: -0.62 },
-    target: { x: 0.85, y: 1.38, z: -0.02 },
-    yawOffsetLimit: 1.85,
+    target: { x: 1.25, y: 1.38, z: -0.02 },
+    yawOffsetLimit: 2.05,
     pitchMin: -0.45,
     pitchMax: 1.05,
   },
@@ -154,10 +154,10 @@ export const POV_PRESETS: Record<PovPresetId, PovPreset> = {
     id: 'seat',
     label: 'Seat',
     shortLabel: 'Seat',
-    description: 'Seated in the captain chair overlooking the sofa & panoramic window',
-    position: { x: 1.34, y: 1.12, z: -0.18 },
-    target: { x: -0.45, y: 0.98, z: -0.42 },
-    yawOffsetLimit: 1.95,
+    description: 'Front captain chair view straight out the windshield down the highway',
+    position: { x: 1.56, y: 1.22, z: -0.22 },
+    target: { x: 14.0, y: 0.96, z: -0.06 },
+    yawOffsetLimit: 2.15,
     pitchMin: -0.68,
     pitchMax: 0.72,
   },
@@ -168,7 +168,7 @@ export const POV_PRESETS: Record<PovPresetId, PovPreset> = {
     description: 'Centered straight-on viewing angle facing the Smart TV screen',
     position: { x: -0.18, y: 1.18, z: -0.22 },
     target: { ...TV_FOCUS_TARGET },
-    yawOffsetLimit: 1.75,
+    yawOffsetLimit: 1.95,
     pitchMin: -0.62,
     pitchMax: 0.65,
   },

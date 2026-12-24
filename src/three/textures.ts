@@ -49,6 +49,10 @@ export interface ProceduralTextureSet {
   sidingMap: THREE.CanvasTexture;
   cityFacadeMap: THREE.CanvasTexture;
   cityFacadeEmissive: THREE.CanvasTexture;
+  highwayRoadMap: THREE.CanvasTexture;
+  headlinerMap: THREE.CanvasTexture;
+  dashClusterMap: THREE.CanvasTexture;
+  infotainmentMap: THREE.CanvasTexture;
   mistTex: THREE.CanvasTexture;
   contactShadow: THREE.CanvasTexture;
   dispose: () => void;
@@ -477,6 +481,154 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   const contactShadow = new THREE.CanvasTexture(shC);
   contactShadow.needsUpdate = true;
 
+  // 16. Scrolling Two-Lane Highway Road Texture (U = forward X axis, V = road width Z)
+  const [hwC, hwCtx] = makeCanvas(512, 512);
+  hwCtx.fillStyle = '#252930';
+  hwCtx.fillRect(0, 0, 512, 512);
+  // Subtle aggregate grain & longitudinal tire tracks
+  for (let i = 0; i < 6400; i++) {
+    const x = (i * 179) % 512;
+    const y = (i * 283 + Math.floor(i / 4) * 17) % 512;
+    const c = 30 + (i % 26);
+    hwCtx.fillStyle = `rgb(${c}, ${c + 2}, ${c + 5})`;
+    hwCtx.fillRect(x, y, 2, 2);
+  }
+  // Darker worn tire-track lanes
+  const tireYs = [128, 198, 314, 384];
+  for (const ty of tireYs) {
+    const g = hwCtx.createLinearGradient(0, ty - 18, 0, ty + 18);
+    g.addColorStop(0, 'rgba(10, 12, 16, 0)');
+    g.addColorStop(0.5, 'rgba(10, 12, 16, 0.28)');
+    g.addColorStop(1, 'rgba(10, 12, 16, 0)');
+    hwCtx.fillStyle = g;
+    hwCtx.fillRect(0, ty - 18, 512, 36);
+  }
+  // Gravel edge shoulders
+  hwCtx.fillStyle = '#3b3732';
+  hwCtx.fillRect(0, 0, 512, 42);
+  hwCtx.fillRect(0, 470, 512, 42);
+  for (let i = 0; i < 1100; i++) {
+    const x = (i * 131) % 512;
+    const y = i % 2 === 0 ? (i * 29) % 42 : 470 + ((i * 31) % 42);
+    const v = 52 + (i % 34);
+    hwCtx.fillStyle = `rgb(${v + 6}, ${v + 2}, ${v - 4})`;
+    hwCtx.fillRect(x, y, 2, 2);
+  }
+  // Crisp white solid edge lines
+  hwCtx.fillStyle = 'rgba(232, 228, 218, 0.86)';
+  hwCtx.fillRect(0, 48, 512, 9);
+  hwCtx.fillRect(0, 455, 512, 9);
+  // Crisp dashed warm-amber center highway markings (runs along X!)
+  hwCtx.fillStyle = 'rgba(236, 186, 84, 0.92)';
+  hwCtx.fillRect(28, 250, 176, 12);
+  hwCtx.fillRect(284, 250, 176, 12);
+  const highwayRoadMap = finalizeTexture(hwC, true, 12, 1, maxAnisotropy);
+
+  // 17. Automotive Felt Headliner Texture
+  const [hlC, hlCtx] = makeCanvas(256, 256);
+  hlCtx.fillStyle = '#2d2621';
+  hlCtx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 3600; i++) {
+    const x = (i * 97) % 256;
+    const y = (i * 149) % 256;
+    const shade = 38 + (i % 16);
+    hlCtx.fillStyle = `rgb(${shade + 6}, ${shade}, ${shade - 5})`;
+    hlCtx.fillRect(x, y, 2, 2);
+  }
+  const headlinerMap = finalizeTexture(hlC, true, 4, 2, maxAnisotropy);
+
+  // 18. Digital Instrument Cluster (speedometer / RPM / fuel / gear)
+  const [dcC, dcCtx] = makeCanvas(512, 192);
+  dcCtx.fillStyle = '#090b0f';
+  dcCtx.fillRect(0, 0, 512, 192);
+  // Left RPM arc
+  dcCtx.strokeStyle = 'rgba(232, 164, 104, 0.25)';
+  dcCtx.lineWidth = 10;
+  dcCtx.beginPath();
+  dcCtx.arc(118, 108, 62, Math.PI * 0.78, Math.PI * 2.1);
+  dcCtx.stroke();
+  dcCtx.strokeStyle = '#e8a468';
+  dcCtx.beginPath();
+  dcCtx.arc(118, 108, 62, Math.PI * 0.78, Math.PI * 1.38);
+  dcCtx.stroke();
+  // Right speed arc
+  dcCtx.strokeStyle = 'rgba(130, 180, 224, 0.24)';
+  dcCtx.beginPath();
+  dcCtx.arc(394, 108, 62, Math.PI * 0.9, Math.PI * 2.22);
+  dcCtx.stroke();
+  dcCtx.strokeStyle = '#8ec5f0';
+  dcCtx.beginPath();
+  dcCtx.arc(394, 108, 62, Math.PI * 0.9, Math.PI * 1.5);
+  dcCtx.stroke();
+  dcCtx.fillStyle = '#f6f0e8';
+  dcCtx.textAlign = 'center';
+  dcCtx.font = '600 34px monospace';
+  dcCtx.fillText('0', 394, 114);
+  dcCtx.fillStyle = '#9db4c8';
+  dcCtx.font = '500 13px monospace';
+  dcCtx.fillText('KM/H', 394, 136);
+  dcCtx.fillStyle = '#e8a468';
+  dcCtx.font = '600 28px monospace';
+  dcCtx.fillText('P', 118, 114);
+  dcCtx.fillStyle = '#9c8c7c';
+  dcCtx.font = '500 13px monospace';
+  dcCtx.fillText('RPM', 118, 136);
+  // Center miniature road indicator
+  dcCtx.strokeStyle = 'rgba(232, 164, 104, 0.45)';
+  dcCtx.lineWidth = 3;
+  dcCtx.beginPath();
+  dcCtx.moveTo(222, 152);
+  dcCtx.lineTo(246, 72);
+  dcCtx.moveTo(290, 152);
+  dcCtx.lineTo(266, 72);
+  dcCtx.stroke();
+  dcCtx.fillStyle = '#f6f0e8';
+  dcCtx.font = '500 14px monospace';
+  dcCtx.fillText('VANSPACE', 256, 48);
+  const dashClusterMap = new THREE.CanvasTexture(dcC);
+  dashClusterMap.colorSpace = THREE.SRGBColorSpace;
+  dashClusterMap.anisotropy = Math.max(1, maxAnisotropy);
+  dashClusterMap.needsUpdate = true;
+
+  // 19. Center Infotainment Navigation Display
+  const [inC, inCtx] = makeCanvas(512, 288);
+  inCtx.fillStyle = '#11161d';
+  inCtx.fillRect(0, 0, 512, 288);
+  // Stylized topo contour lines
+  inCtx.strokeStyle = 'rgba(92, 128, 146, 0.25)';
+  inCtx.lineWidth = 2;
+  for (let i = 0; i < 6; i++) {
+    inCtx.beginPath();
+    inCtx.ellipse(140 + i * 35, 130 + (i % 2) * 20, 70 + i * 18, 42 + i * 12, 0.3, 0, Math.PI * 2);
+    inCtx.stroke();
+  }
+  // Glowing amber nav route
+  inCtx.strokeStyle = '#e8a468';
+  inCtx.lineWidth = 8;
+  inCtx.lineCap = 'round';
+  inCtx.beginPath();
+  inCtx.moveTo(256, 260);
+  inCtx.quadraticCurveTo(248, 175, 290, 112);
+  inCtx.quadraticCurveTo(320, 70, 368, 42);
+  inCtx.stroke();
+  inCtx.fillStyle = '#f6f0e8';
+  inCtx.beginPath();
+  inCtx.arc(256, 224, 9, 0, Math.PI * 2);
+  inCtx.fill();
+  inCtx.fillStyle = '#11161d';
+  inCtx.fillRect(0, 0, 512, 34);
+  inCtx.fillStyle = '#e8a468';
+  inCtx.font = '600 14px system-ui, sans-serif';
+  inCtx.textAlign = 'left';
+  inCtx.fillText('NAV · SCENIC ROUTE', 16, 22);
+  inCtx.fillStyle = '#9db4c8';
+  inCtx.textAlign = 'right';
+  inCtx.fillText('21°C', 496, 22);
+  const infotainmentMap = new THREE.CanvasTexture(inC);
+  infotainmentMap.colorSpace = THREE.SRGBColorSpace;
+  infotainmentMap.anisotropy = Math.max(1, maxAnisotropy);
+  infotainmentMap.needsUpdate = true;
+
   return {
     floorMap,
     floorBump,
@@ -501,6 +653,10 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     sidingMap,
     cityFacadeMap,
     cityFacadeEmissive,
+    highwayRoadMap,
+    headlinerMap,
+    dashClusterMap,
+    infotainmentMap,
     mistTex,
     contactShadow,
     dispose: () => {
@@ -509,7 +665,8 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
         fabricMap, fabricBump, rugMap, rugBump, linenMap, speakerMap,
         asphaltMap, asphaltBump, asphaltRough, grassMap, grassBump,
         gravelMap, barkMap, barkBump, sidingMap, cityFacadeMap,
-        cityFacadeEmissive, mistTex, contactShadow,
+        cityFacadeEmissive, highwayRoadMap, headlinerMap, dashClusterMap,
+        infotainmentMap, mistTex, contactShadow,
       ].forEach((t) => t.dispose());
     },
   };

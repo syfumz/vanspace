@@ -13,7 +13,8 @@ import type {
   UserProfile,
 } from './shared/types';
 import { computeEffectiveGain, computeYouTubeAudioTarget } from './shared/audioMixer';
-import { getRainPresetConfig, inferRainPresetFromIntensity } from './shared/environment';
+import { getRainPresetConfig, inferRainPresetFromIntensity, ENVIRONMENT_OPTIONS } from './shared/environment';
+import { getTravelStatusLabel, type TravelPhase } from './shared/travelEngine';
 import { normalizeRoomCode, SEATS, STANDING_SPOT } from './shared/validation';
 import {
   loadLocalProfile,
@@ -25,7 +26,12 @@ import {
 } from './utils/storage';
 import { VanAudioEngine } from './utils/audioEngine';
 import { useMultiplayer } from './hooks/useMultiplayer';
-import { TV_OVERLAY_HEIGHT, TV_OVERLAY_WIDTH, VanViewport } from './components/VanViewport';
+import {
+  TV_OVERLAY_HEIGHT,
+  TV_OVERLAY_WIDTH,
+  VanViewport,
+  type TravelStatusSnapshot,
+} from './components/VanViewport';
 import { TvYouTubePlayer, type YTPlayerHandle } from './components/TvYouTubePlayer';
 import type { YouTubeErrorInfo, YouTubeOEmbedMeta, YouTubePlayerStatus } from './shared/youtube';
 import type { PovPresetId } from './shared/cameraBounds';
@@ -69,6 +75,21 @@ export default function App() {
   const [viewTrigger, setViewTrigger] = useState<{ target: PovPresetId; nonce: number }>({
     target: 'default',
     nonce: 0,
+  });
+  const [travelTarget, setTravelTarget] = useState<{ destination: EnvironmentPreset; nonce: number }>({
+    destination: prefs.environmentPreset,
+    nonce: 0,
+  });
+  const [travelStatus, setTravelStatus] = useState<{
+    phase: TravelPhase;
+    destination: EnvironmentPreset;
+    speedKmh: number;
+    progress: number;
+  }>({
+    phase: 'idle',
+    destination: prefs.environmentPreset,
+    speedKmh: 0,
+    progress: 0,
   });
   const [hudHidden, setHudHidden] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -120,6 +141,28 @@ export default function App() {
     audioRef.current?.unlock();
     audioRef.current?.playSfx('button');
     setPrefs((prev) => ({ ...prev, environmentPreset }));
+    if (mode === 'playing') {
+      setTravelTarget((prev) => ({ destination: environmentPreset, nonce: prev.nonce + 1 }));
+    }
+  }, [mode]);
+
+  const handleTravelUpdate = useCallback((snap: TravelStatusSnapshot) => {
+    setTravelStatus((prev) => {
+      if (
+        prev.phase === snap.phase &&
+        prev.destination === snap.destination &&
+        prev.speedKmh === snap.speedKmh &&
+        Math.abs(prev.progress - snap.progress) < 0.015
+      ) {
+        return prev;
+      }
+      return {
+        phase: snap.phase,
+        destination: snap.destination,
+        speedKmh: snap.speedKmh,
+        progress: snap.progress,
+      };
+    });
   }, []);
 
   const handleThunder = useCallback((delayMs: number) => {
@@ -342,6 +385,7 @@ export default function App() {
     setActivePov('default');
     setIsFocusTv(false);
     setViewTrigger({ target: 'default', nonce: 0 });
+    setTravelStatus({ phase: 'idle', destination: prefs.environmentPreset, speedKmh: 0, progress: 0 });
     setYtStatus('idle');
     setYtErrorInfo(null);
     setYtMeta(null);
@@ -526,6 +570,7 @@ export default function App() {
         players={previewPlayers}
         youId={mp.youId}
         viewTrigger={viewTrigger}
+        travelTarget={travelTarget}
         activePov={activePov}
         isFocusTv={isFocusTv}
         isTitleMode={mode === 'title'}
@@ -540,6 +585,7 @@ export default function App() {
         mediaImageEl={mediaImageEl}
         tvOverlayRef={tvOverlayRef}
         onThunder={handleThunder}
+        onTravelUpdate={handleTravelUpdate}
         onManualLook={() => setIsFocusTv(false)}
         onInteract={handleSceneInteract}
         onWipeWindow={(uv) => mp.wipeWindow(uv.x, uv.y, 0.085)}
@@ -738,6 +784,8 @@ export default function App() {
           {activePanel === 'atmosphere' && (
             <AtmospherePanel
               environmentPreset={prefs.environmentPreset}
+              travelPhase={travelStatus.phase}
+              travelDestination={travelStatus.destination}
               rainPreset={prefs.rainPreset}
               timeOfDay={displayedRoom.timeOfDay}
               lamp={displayedRoom.lamp}
@@ -819,8 +867,37 @@ export default function App() {
             </div>
           )}
 
+          {/* Non-blocking Road-Trip Travel HUD Badge (static indicator, zero pulsing dots) */}
+          {travelStatus.phase !== 'idle' && (
+            <div
+              data-testid="travel-hud-badge"
+              className="pointer-events-none fixed top-14 sm:top-4 left-1/2 -translate-x-1/2 z-30 flex flex-col gap-1.5 px-3.5 py-2 rounded-lg text-[11px] sm:text-xs font-medium text-[#f6f0e8] min-w-[210px] max-w-[88vw]"
+              style={{
+                backgroundColor: 'rgba(22, 17, 14, 0.9)',
+                border: '1px solid rgba(232, 164, 104, 0.45)',
+              }}
+            >
+              <div className="flex items-center justify-between gap-3 whitespace-nowrap">
+                <span>
+                  {getTravelStatusLabel(
+                    travelStatus.phase,
+                    ENVIRONMENT_OPTIONS.find((e) => e.id === travelStatus.destination)?.shortLabel ??
+                      travelStatus.destination,
+                    travelStatus.speedKmh,
+                  )}
+                </span>
+              </div>
+              <div className="w-full h-1 rounded-full bg-[#f6f0e8]/12 overflow-hidden">
+                <div
+                  className="h-full bg-[#e8a468] transition-[width] duration-150 ease-linear"
+                  style={{ width: `${Math.round(Math.min(1, Math.max(0, travelStatus.progress)) * 100)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
           {/* Subtle mobile portrait landscape suggestion (dismissible, non-blocking) */}
-          {prefs.autoLandscapeHint && !dismissLandscape && (
+          {prefs.autoLandscapeHint && !dismissLandscape && travelStatus.phase === 'idle' && (
             <div className="sm:hidden portrait:flex hidden fixed top-16 left-1/2 -translate-x-1/2 z-30 items-center gap-2 px-3 py-1.5 rounded-lg bg-[#1b1613] border border-[#e8a468]/30 text-[11px] text-[#e7ddd0] whitespace-nowrap">
               <RotateCw className="w-3.5 h-3.5 text-[#e8a468]" />
               Rotate to landscape for the best view
