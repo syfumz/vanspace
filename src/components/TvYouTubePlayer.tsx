@@ -1,6 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, ExternalLink } from 'lucide-react';
+import { AlertCircle, ExternalLink, Loader2, RefreshCw } from 'lucide-react';
 import { buildYouTubeEmbedUrl } from '../shared/validation';
+import {
+  buildYouTubeWatchUrl,
+  checkYouTubeOEmbed,
+  classifyYouTubeError,
+  makeOEmbedDisabledError,
+  makeOEmbedNotFoundError,
+  makeTimeoutError,
+  type YouTubeErrorInfo,
+  type YouTubeOEmbedMeta,
+  type YouTubePlayerStatus,
+} from '../shared/youtube';
 
 export interface YTPlayerHandle {
   playVideo: () => void;
@@ -32,22 +43,6 @@ declare global {
   }
 }
 
-function describeYouTubeError(code: number): string {
-  switch (code) {
-    case 2:
-      return 'Invalid YouTube video ID or link. Please check the URL and try again.';
-    case 5:
-      return 'This video encountered an HTML5 playback error in your browser.';
-    case 100:
-      return 'This YouTube video was removed or is set to private.';
-    case 101:
-    case 150:
-      return 'Playback blocked: the owner disabled embedding, or YouTube requested browser verification. Try another video or open directly on YouTube.';
-    default:
-      return 'Unable to play this YouTube video on the TV screen. It may restrict embedding.';
-  }
-}
-
 interface TvYouTubePlayerProps {
   videoId: string;
   isPlaying: boolean;
@@ -55,7 +50,10 @@ interface TvYouTubePlayerProps {
   startSeconds: number;
   seekNonce?: number;
   interactive: boolean;
-  onError: (message: string | null) => void;
+  onStatusChange: (status: YouTubePlayerStatus) => void;
+  onError: (error: YouTubeErrorInfo | null) => void;
+  onMetaLoaded?: (meta: YouTubeOEmbedMeta | null) => void;
+  onTryAnotherVideo: () => void;
   onPlayerHandle: (handle: YTPlayerHandle | null) => void;
   onUserPlaybackChange?: (playing: boolean, currentTime: number) => void;
 }
@@ -97,6 +95,15 @@ function ensureYouTubeApiLoaded(): Promise<void> {
   return ytApiPromise;
 }
 
+function safeDestroy(player: YTPlayerHandle | null) {
+  if (!player) return;
+  try {
+    player.destroy();
+  } catch {
+    // ignore teardown errors from already-unmounted iframes
+  }
+}
+
 export function TvYouTubePlayer({
   videoId,
   isPlaying,
@@ -104,18 +111,45 @@ export function TvYouTubePlayer({
   startSeconds,
   seekNonce,
   interactive,
+  onStatusChange,
   onError,
+  onMetaLoaded,
+  onTryAnotherVideo,
   onPlayerHandle,
+  onUserPlaybackChange,
 }: TvYouTubePlayerProps) {
-  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
   const playerRef = useRef<YTPlayerHandle | null>(null);
   const readyRef = useRef(false);
-  const [embedError, setEmbedError] = useState<string | null>(null);
+  const blockedRef = useRef(false);
+  const oembedAllowedRef = useRef<boolean | null>(null);
+  const lastPlayerStateRef = useRef<number | null>(null);
+
+  const [status, setStatus] = useState<YouTubePlayerStatus>('checking');
+  const [errorInfo, setErrorInfo] = useState<YouTubeErrorInfo | null>(null);
+  const [iframeAllowed, setIframeAllowed] = useState(false);
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
+
+  // Keep latest callbacks in refs so effects only re-run when videoId changes
+  const cbRef = useRef({
+    onStatusChange,
+    onError,
+    onMetaLoaded,
+    onPlayerHandle,
+    onUserPlaybackChange,
+  });
+  cbRef.current = {
+    onStatusChange,
+    onError,
+    onMetaLoaded,
+    onPlayerHandle,
+    onUserPlaybackChange,
+  };
+
+  // Capture initial start/play strictly per videoId so re-renders never rebuild the iframe URL
   const initialStartRef = useRef(startSeconds);
   const initialPlayRef = useRef(isPlaying);
-  // Capture initial start/play only when videoId changes
   const embedUrl = useMemo(() => {
     initialStartRef.current = startSeconds;
     initialPlayRef.current = isPlaying;
@@ -132,33 +166,149 @@ export function TvYouTubePlayer({
   const playRef = useRef(isPlaying);
   playRef.current = isPlaying;
 
-  // Bind YouTube IFrame Player API to the EXISTING official iframe element
+  // Step 1: Pre-check YouTube oEmbed metadata before mounting the iframe.
+  // Owner-disabled embeds (401/403) and missing videos (404) stop immediately with zero iframe mount/reload.
   useEffect(() => {
+    blockedRef.current = false;
+    readyRef.current = false;
+    oembedAllowedRef.current = null;
+    lastPlayerStateRef.current = null;
+    safeDestroy(playerRef.current);
+    playerRef.current = null;
+    cbRef.current.onPlayerHandle(null);
+    cbRef.current.onMetaLoaded?.(null);
+
     if (!embedUrl) {
-      const msg = 'Invalid YouTube video URL.';
-      setEmbedError(msg);
-      onError(msg);
+      const info = classifyYouTubeError(2, null);
+      blockedRef.current = true;
+      setIframeAllowed(false);
+      setErrorInfo(info);
+      setStatus('error');
+      cbRef.current.onError(info);
+      cbRef.current.onStatusChange('error');
       return;
     }
 
+    const abortController = new AbortController();
     let cancelled = false;
-    readyRef.current = false;
-    setEmbedError(null);
-    onError(null);
+
+    setIframeAllowed(false);
+    setErrorInfo(null);
+    setStatus('checking');
+    cbRef.current.onError(null);
+    cbRef.current.onStatusChange('checking');
+
+    void checkYouTubeOEmbed(videoId, abortController.signal).then((result) => {
+      if (cancelled) return;
+      if (result.status === 'embed_disabled') {
+        const info = makeOEmbedDisabledError();
+        blockedRef.current = true;
+        oembedAllowedRef.current = false;
+        setIframeAllowed(false);
+        setErrorInfo(info);
+        setStatus('error');
+        cbRef.current.onError(info);
+        cbRef.current.onStatusChange('error');
+        return;
+      }
+      if (result.status === 'not_found') {
+        const info = makeOEmbedNotFoundError();
+        blockedRef.current = true;
+        oembedAllowedRef.current = false;
+        setIframeAllowed(false);
+        setErrorInfo(info);
+        setStatus('error');
+        cbRef.current.onError(info);
+        cbRef.current.onStatusChange('error');
+        return;
+      }
+      if (result.status === 'ok') {
+        oembedAllowedRef.current = true;
+        if (result.title || result.author) {
+          cbRef.current.onMetaLoaded?.({ title: result.title, author: result.author });
+        }
+      } else {
+        oembedAllowedRef.current = null;
+      }
+      setStatus('loading');
+      cbRef.current.onStatusChange('loading');
+      setIframeAllowed(true);
+    });
+
+    return () => {
+      cancelled = true;
+      abortController.abort();
+    };
+  }, [embedUrl, videoId]);
+
+  // Step 2: Once oEmbed permits (or is indeterminate), mount ONE imperative iframe inside hostRef
+  // (React never owns children of hostRef, so YT.Player.destroy() can never cause removeChild errors).
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!iframeAllowed || !embedUrl || blockedRef.current || !host) return;
+
+    let cancelled = false;
+    let loadTimer: number | null = null;
+    const clearLoadTimer = () => {
+      if (loadTimer !== null) {
+        window.clearTimeout(loadTimer);
+        loadTimer = null;
+      }
+    };
+
+    const teardownHost = () => {
+      safeDestroy(playerRef.current);
+      playerRef.current = null;
+      host.replaceChildren();
+    };
+
+    const failTerminal = (info: YouTubeErrorInfo) => {
+      if (cancelled || blockedRef.current) return;
+      clearLoadTimer();
+      blockedRef.current = true;
+      readyRef.current = false;
+      teardownHost();
+      cbRef.current.onPlayerHandle(null);
+      setIframeAllowed(false);
+      setErrorInfo(info);
+      setStatus('error');
+      cbRef.current.onError(info);
+      cbRef.current.onStatusChange('error');
+    };
+
+    teardownHost();
+    const iframe = document.createElement('iframe');
+    iframe.id = `vanspace-tv-yt-${videoId}`;
+    iframe.src = embedUrl;
+    iframe.title = 'VANSPACE TV YouTube Player';
+    iframe.width = '100%';
+    iframe.height = '100%';
+    iframe.className = 'w-full h-full border-0 block';
+    iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+    iframe.setAttribute(
+      'allow',
+      'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen',
+    );
+    host.appendChild(iframe);
 
     const bind = () => {
-      if (cancelled || !iframeRef.current || !window.YT?.Player) return;
-      try {
-        playerRef.current?.destroy();
-      } catch {
-        // ignore
-      }
-      playerRef.current = new window.YT.Player(iframeRef.current, {
+      if (cancelled || blockedRef.current || !host.contains(iframe) || !window.YT?.Player) return;
+      safeDestroy(playerRef.current);
+
+      // Single load timeout only after YT API binds, so slow connections don't silently hang forever
+      loadTimer = window.setTimeout(() => {
+        if (!readyRef.current && !blockedRef.current) {
+          failTerminal(makeTimeoutError());
+        }
+      }, 15000);
+
+      playerRef.current = new window.YT.Player(iframe, {
         events: {
           onReady: (e) => {
-            if (cancelled) return;
+            if (cancelled || blockedRef.current) return;
+            clearLoadTimer();
             readyRef.current = true;
-            onPlayerHandle(e.target);
+            cbRef.current.onPlayerHandle(e.target);
             try {
               e.target.setVolume(volRef.current);
               if (volRef.current === 0) e.target.mute();
@@ -166,14 +316,45 @@ export function TvYouTubePlayer({
               if (playRef.current) e.target.playVideo();
               else e.target.pauseVideo();
             } catch {
-              // ignore browser autoplay restriction errors
+              // ignore autoplay restriction errors
+            }
+          },
+          onStateChange: (e) => {
+            if (cancelled || blockedRef.current) return;
+            clearLoadTimer();
+            const ytState = Number(e?.data);
+            lastPlayerStateRef.current = ytState;
+            let currentTime = 0;
+            try {
+              const t = e.target.getCurrentTime();
+              if (typeof t === 'number' && Number.isFinite(t)) currentTime = t;
+            } catch {
+              // ignore
+            }
+            if (ytState === 1) {
+              setStatus('playing');
+              cbRef.current.onStatusChange('playing');
+              if (!playRef.current) {
+                cbRef.current.onUserPlaybackChange?.(true, currentTime);
+              }
+            } else if (ytState === 2 || ytState === 0) {
+              setStatus('paused');
+              cbRef.current.onStatusChange('paused');
+              if (playRef.current) {
+                cbRef.current.onUserPlaybackChange?.(false, currentTime);
+              }
+            } else if (ytState === 5) {
+              setStatus('paused');
+              cbRef.current.onStatusChange('paused');
+            } else if (ytState === 3 || ytState === -1) {
+              setStatus('loading');
+              cbRef.current.onStatusChange('loading');
             }
           },
           onError: (e) => {
-            if (cancelled) return;
-            const msg = describeYouTubeError(Number(e?.data));
-            setEmbedError(msg);
-            onError(msg);
+            if (cancelled || blockedRef.current) return;
+            const info = classifyYouTubeError(Number(e?.data), oembedAllowedRef.current);
+            failTerminal(info);
           },
         },
       });
@@ -182,40 +363,40 @@ export function TvYouTubePlayer({
     void ensureYouTubeApiLoaded()
       .then(() => bind())
       .catch(() => {
-        // Iframe still works natively without JS API (e.g., adblocker on iframe_api)
+        // Adblocker or offline blocked iframe_api script; keep native iframe mounted without reload loops.
+        if (!cancelled && !blockedRef.current) {
+          setStatus('paused');
+          cbRef.current.onStatusChange('paused');
+        }
       });
 
     return () => {
       cancelled = true;
+      clearLoadTimer();
       readyRef.current = false;
-      onPlayerHandle(null);
-      try {
-        playerRef.current?.destroy();
-      } catch {
-        // ignore
-      }
-      playerRef.current = null;
+      cbRef.current.onPlayerHandle(null);
+      teardownHost();
     };
-  }, [embedUrl, videoId]);
+  }, [embedUrl, iframeAllowed, videoId]);
 
-  // Sync play/pause & volume changes into the active player
+  // Sync play/pause & volume changes into the active player (never touches blocked videos)
   useEffect(() => {
     const p = playerRef.current;
-    if (!p || !readyRef.current) return;
+    if (blockedRef.current || !p || !readyRef.current) return;
     try {
       p.setVolume(effectiveVol);
       if (effectiveVol === 0) p.mute();
       else p.unMute();
-      if (isPlaying) p.playVideo();
-      else p.pauseVideo();
+      if (isPlaying && lastPlayerStateRef.current !== 1) p.playVideo();
+      else if (!isPlaying && lastPlayerStateRef.current === 1) p.pauseVideo();
     } catch {
       // ignore player state errors
     }
   }, [effectiveVol, isPlaying]);
 
-  // Explicit restart/seek trigger
+  // Explicit restart/seek trigger (never touches blocked videos)
   useEffect(() => {
-    if (!seekNonce) return;
+    if (!seekNonce || blockedRef.current) return;
     const p = playerRef.current;
     if (!p || !readyRef.current) return;
     try {
@@ -225,43 +406,59 @@ export function TvYouTubePlayer({
     }
   }, [seekNonce, startSeconds]);
 
-  if (!embedUrl) {
-    return null;
-  }
+  const watchUrl = buildYouTubeWatchUrl(videoId);
+  const showLoadingOverlay = !errorInfo && (status === 'checking' || status === 'loading');
 
   return (
     <div
       className="relative w-full h-full bg-[#090807] overflow-hidden"
-      style={{ pointerEvents: interactive ? 'auto' : 'none' }}
+      data-yt-status={status}
+      style={{ pointerEvents: errorInfo ? 'auto' : interactive ? 'auto' : 'none' }}
     >
-      <iframe
-        ref={iframeRef}
-        id={`vanspace-tv-yt-${videoId}`}
-        key={embedUrl}
-        src={embedUrl}
-        title="VANSPACE TV YouTube Player"
-        width="100%"
-        height="100%"
-        className="w-full h-full border-0 block"
-        referrerPolicy="strict-origin-when-cross-origin"
-        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-      />
+      <div ref={hostRef} className="w-full h-full" />
 
-      {embedError && (
+      {showLoadingOverlay && (
         <div
+          className="absolute inset-0 bg-[#0f0c0a]/82 text-[#f6f0e8] flex flex-col items-center justify-center gap-2.5 px-6 text-center pointer-events-none"
+          aria-live="polite"
+        >
+          <Loader2 className="w-7 h-7 text-[#e8a468] animate-spin" />
+          <p className="text-xs font-medium tracking-wide text-[#e7ddd0]">
+            {status === 'checking' ? 'Memeriksa izin embed video...' : 'Memuat pemutar YouTube...'}
+          </p>
+        </div>
+      )}
+
+      {errorInfo && (
+        <div
+          role="alert"
           className="absolute inset-0 bg-[#140f0d] text-[#f6f0e8] flex flex-col items-center justify-center gap-3 p-6 text-center"
           style={{ pointerEvents: 'auto' }}
         >
-          <AlertCircle className="w-9 h-9 text-[#f28b75]" />
-          <p className="text-sm font-medium max-w-[360px] leading-snug">{embedError}</p>
-          <a
-            href={`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] text-[#14100e] text-xs font-semibold"
-          >
-            Open on YouTube <ExternalLink className="w-3.5 h-3.5" />
-          </a>
+          <AlertCircle className="w-9 h-9 text-[#f28b75] shrink-0" />
+          <div className="max-w-[420px] flex flex-col gap-1.5">
+            <h3 className="text-sm font-semibold text-[#f6f0e8]">{errorInfo.title}</h3>
+            <p className="text-xs text-[#cbbdad] leading-relaxed">{errorInfo.message}</p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            {errorInfo.showOpenOnYouTube && (
+              <a
+                href={watchUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] text-[#14100e] text-xs font-semibold"
+              >
+                Open on YouTube <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={onTryAnotherVideo}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2b221c] hover:bg-[#3a2e26] border border-[#f6f0e8]/15 text-[#f6f0e8] text-xs font-semibold cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" /> Coba Video Lain
+            </button>
+          </div>
         </div>
       )}
     </div>

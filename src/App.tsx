@@ -23,6 +23,7 @@ import { VanAudioEngine } from './utils/audioEngine';
 import { useMultiplayer } from './hooks/useMultiplayer';
 import { TV_OVERLAY_HEIGHT, TV_OVERLAY_WIDTH, VanViewport } from './components/VanViewport';
 import { TvYouTubePlayer, type YTPlayerHandle } from './components/TvYouTubePlayer';
+import type { YouTubeErrorInfo, YouTubeOEmbedMeta, YouTubePlayerStatus } from './shared/youtube';
 import { MainMenu } from './components/MainMenu';
 import {
   AboutModal,
@@ -68,7 +69,10 @@ export default function App() {
   const [screenVideoEl, setScreenVideoEl] = useState<HTMLVideoElement | null>(null);
 
   // Persistent YouTube TV state so playback continues when MediaPanel is closed
-  const [ytError, setYtError] = useState<string | null>(null);
+  const [ytStatus, setYtStatus] = useState<YouTubePlayerStatus>('idle');
+  const [ytErrorInfo, setYtErrorInfo] = useState<YouTubeErrorInfo | null>(null);
+  const [ytMeta, setYtMeta] = useState<YouTubeOEmbedMeta | null>(null);
+  const [focusUrlNonce, setFocusUrlNonce] = useState(0);
   const [ytPlayerHandle, setYtPlayerHandle] = useState<YTPlayerHandle | null>(null);
   const [tvSeekNonce, setTvSeekNonce] = useState(0);
   const [tvSeekTarget, setTvSeekTarget] = useState(0);
@@ -153,10 +157,12 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toastError]);
 
-  // Clear stale YouTube error when TV returns to standby / switches away from YouTube
+  // Clear stale YouTube status/error when TV returns to standby / switches away from YouTube
   useEffect(() => {
     if (!mp.room || mp.room.tv.mode !== 'youtube' || !mp.room.tv.videoId) {
-      setYtError(null);
+      setYtStatus('idle');
+      setYtErrorInfo(null);
+      setYtMeta(null);
     }
   }, [mp.room?.tv.mode, mp.room?.tv.videoId]);
 
@@ -265,7 +271,9 @@ export default function App() {
     setActivePanel('none');
     setShowSettingsInVan(false);
     setHudHidden(false);
-    setYtError(null);
+    setYtStatus('idle');
+    setYtErrorInfo(null);
+    setYtMeta(null);
     setMediaImageEl(null);
     setMode('title');
   };
@@ -411,6 +419,30 @@ export default function App() {
     setTvSeekNonce((n) => n + 1);
   }, []);
 
+  const handleTryAnotherVideo = useCallback(() => {
+    setYtStatus('idle');
+    setYtErrorInfo(null);
+    setYtMeta(null);
+    setActivePanel('media');
+    setFocusUrlNonce((n) => n + 1);
+    mp.updateTv({
+      mode: 'idle',
+      videoId: null,
+      youtubeUrl: '',
+      title: 'Standby — Cozy Rain Channel',
+      isPlaying: false,
+      currentTime: 0,
+      activeMediaId: null,
+    });
+  }, [mp.updateTv]);
+
+  const handleUserPlaybackChange = useCallback(
+    (playing: boolean, currentTime: number) => {
+      mp.updateTv({ isPlaying: playing, currentTime });
+    },
+    [mp.updateTv],
+  );
+
   const showYoutubePlayer = mode === 'playing' && displayedRoom.tv.mode === 'youtube' && Boolean(displayedRoom.tv.videoId);
   const tvInteractive = !showSettingsInVan && activePanel !== 'privacy' && activePanel !== 'character';
 
@@ -469,8 +501,12 @@ export default function App() {
             }
             seekNonce={tvSeekNonce}
             interactive={tvInteractive}
-            onError={setYtError}
+            onStatusChange={setYtStatus}
+            onError={setYtErrorInfo}
+            onMetaLoaded={setYtMeta}
+            onTryAnotherVideo={handleTryAnotherVideo}
             onPlayerHandle={setYtPlayerHandle}
+            onUserPlaybackChange={handleUserPlaybackChange}
           />
         )}
       </div>
@@ -585,8 +621,12 @@ export default function App() {
               canShareScreen={canShareScreen}
               isSharingScreen={mp.isSharingScreen}
               activeScreenStream={mp.activeScreenStream}
-              ytError={ytError}
+              ytStatus={ytStatus}
+              ytErrorInfo={ytErrorInfo}
+              ytMeta={ytMeta}
               ytPlayerHandle={ytPlayerHandle}
+              focusUrlNonce={focusUrlNonce}
+              onTryAnotherVideo={handleTryAnotherVideo}
               onFocusTvCamera={() => setCameraPreset('cinema')}
               onClose={() => setActivePanel('none')}
               onUpdateTv={mp.updateTv}
