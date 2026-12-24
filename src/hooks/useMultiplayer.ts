@@ -16,8 +16,19 @@ import type {
   TVState,
   WindowState,
 } from '../shared/types';
+import {
+  ALLOWED_EMOJIS,
+  ALLOWED_EMOTES,
+  appendClearedPatch,
+  clamp,
+  normalizeRoomCode,
+  sanitizeCharacter,
+  sanitizeChatText,
+  sanitizeNickname,
+  SEATS,
+} from '../shared/validation';
 
-export type ConnectionStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error';
+export type ConnectionStatus = 'idle' | 'connecting' | 'connected' | 'local' | 'reconnecting' | 'error';
 
 const ICE_CONFIG: RTCConfiguration = {
   iceServers: [
@@ -25,6 +36,130 @@ const ICE_CONFIG: RTCConfiguration = {
     { urls: 'stun:stun1.l.google.com:19302' },
   ],
 };
+
+const LOCAL_ROOM_PRESETS: Record<string, { name: string; description: string; timeOfDay: TimeOfDay }> = {
+  RAINY1: {
+    name: 'Rainy Overlook',
+    description: 'Local solo session — multiplayer backend not detected on this host.',
+    timeOfDay: 'night',
+  },
+  COAST2: {
+    name: 'Dusk Horizon',
+    description: 'Local solo session overlooking the rainy coast.',
+    timeOfDay: 'evening',
+  },
+  WOODS3: {
+    name: 'Misty Pine Stop',
+    description: 'Local solo session parked by misty pines.',
+    timeOfDay: 'day',
+  },
+};
+
+function makeLocalId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function buildLocalRoom(
+  roomCode: string,
+  opts: {
+    userId: string;
+    nickname: string;
+    character: CharacterConfig;
+    name?: string;
+    timeOfDay?: TimeOfDay;
+  },
+): { room: RoomState; welcomeMsg: ChatMessage } {
+  const code = normalizeRoomCode(roomCode) || 'RAINY1';
+  const preset = LOCAL_ROOM_PRESETS[code];
+  const now = Date.now();
+  const you: PlayerState = {
+    id: opts.userId,
+    nickname: sanitizeNickname(opts.nickname),
+    character: sanitizeCharacter(opts.character),
+    seatIndex: 1,
+    x: SEATS[1].x,
+    y: SEATS[1].y,
+    z: SEATS[1].z,
+    rotationY: SEATS[1].rotationY,
+    action: 'sit',
+    isMuted: true,
+    isSpeaking: false,
+    isSharingScreen: false,
+    isHost: true,
+    joinedAt: now,
+  };
+
+  const room: RoomState = {
+    id: `local_${code}`,
+    code,
+    name: opts.name || preset?.name || 'Rainy Overlook',
+    type: 'public',
+    description: preset?.description || 'Solo local session.',
+    hostId: opts.userId,
+    createdAt: now,
+    timeOfDay: opts.timeOfDay || preset?.timeOfDay || 'night',
+    tv: {
+      mode: 'idle',
+      youtubeUrl: '',
+      videoId: null,
+      title: 'Standby — Cozy Rain Channel',
+      isPlaying: false,
+      currentTime: 0,
+      updatedAt: now,
+      volume: 0.7,
+      controllerId: opts.userId,
+      screenSharerId: null,
+      activeMediaId: null,
+      activeMediaPage: 1,
+    },
+    radio: { isPlaying: false, stationIndex: 0, volume: 0.55 },
+    lamp: { isOn: true, intensity: 1.0, warmth: 0.85 },
+    window: { fogLevel: 0.48, rainIntensity: 0.72, curtainOpen: 0.85, wipeSeed: 1, clearedPatches: [] },
+    table: { lanternOn: true, mugSteam: true, bookOpen: true },
+    settings: {
+      maxPlayers: 5,
+      isLocked: false,
+      allowGuestTVControl: true,
+      allowGuestScreenShare: true,
+      allowGuestRadio: true,
+      allowGuestAtmosphere: true,
+      allowVoiceChat: true,
+    },
+    players: [you],
+  };
+
+  const welcomeMsg: ChatMessage = {
+    id: makeLocalId('sys'),
+    roomCode: room.code,
+    senderId: 'system',
+    senderName: 'VANSPACE',
+    text: 'Running in Solo (Offline) mode because no live multiplayer WebSocket server is reachable on this deployment. You can still control YouTube TV, radio, lighting, window rain, character, and local chat.',
+    kind: 'system',
+    timestamp: now,
+  };
+
+  return { room, welcomeMsg };
+}
+
+async function probeBackendAvailable(): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 4500);
+  try {
+    const res = await fetch('/api/health', { cache: 'no-store', signal: controller.signal });
+    if (!res.ok) return false;
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) return false;
+    const data = (await res.json()) as { ok?: boolean; service?: string };
+    return Boolean(data && data.ok && data.service === 'vanspace');
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
 
 export interface UseMultiplayerOptions {
   userId: string;
@@ -42,6 +177,7 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
   const [youId, setYouId] = useState<string>(opts.userId);
   const [lastError, setLastError] = useState<string | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [isLocalMode, setIsLocalMode] = useState(false);
 
   // Voice Chat & Screen Share state
   const [micEnabled, setMicEnabled] = useState(false);
@@ -54,6 +190,11 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
   const targetRoomRef = useRef<string | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const intentionallyClosedRef = useRef(false);
+  const everConnectedRef = useRef(false);
+  const connectAttemptIdRef = useRef(0);
+  const isLocalModeRef = useRef(false);
+  isLocalModeRef.current = isLocalMode;
+
   const optsRef = useRef(opts);
   optsRef.current = opts;
   const chatOpenRef = useRef(false);
@@ -65,11 +206,13 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
   const screenPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
 
-  const sendWs = useCallback((msg: ClientWsMessage) => {
+  const sendWs = useCallback((msg: ClientWsMessage): boolean => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(msg));
+      return true;
     }
+    return false;
   }, []);
 
   const setChatOpen = useCallback((open: boolean) => {
@@ -87,6 +230,23 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
       el.remove();
     }
     audioElsRef.current.clear();
+  }, []);
+
+  const activateLocalRoom = useCallback((roomCode: string, overrides?: { name?: string; timeOfDay?: TimeOfDay }) => {
+    const built = buildLocalRoom(roomCode, {
+      userId: optsRef.current.userId,
+      nickname: optsRef.current.nickname,
+      character: optsRef.current.character,
+      name: overrides?.name,
+      timeOfDay: overrides?.timeOfDay,
+    });
+    setIsLocalMode(true);
+    setStatus('local');
+    setYouId(optsRef.current.userId);
+    setRoom(built.room);
+    setMessages([built.welcomeMsg]);
+    setMedia([]);
+    setLastError(null);
   }, []);
 
   const ensureVoicePeer = useCallback((peerId: string, initiate: boolean) => {
@@ -188,148 +348,200 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
     }
   }, [ensureScreenPeer, ensureVoicePeer, sendWs]);
 
-  const connectToRoom = useCallback((roomCode: string) => {
+  const connectToRoom = useCallback((roomCode: string, localOverrides?: { name?: string; timeOfDay?: TimeOfDay; forceLocal?: boolean }) => {
+    const attemptId = ++connectAttemptIdRef.current;
     intentionallyClosedRef.current = false;
+    everConnectedRef.current = false;
     targetRoomRef.current = roomCode;
     setLastError(null);
-    setStatus('connecting');
+
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
 
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-    wsRef.current = ws;
+    if (localOverrides?.forceLocal) {
+      activateLocalRoom(roomCode, localOverrides);
+      return;
+    }
 
-    ws.onopen = () => {
-      setStatus('connected');
-      sendWs({
-        type: 'room:join',
-        roomCode,
-        userId: optsRef.current.userId,
-        nickname: optsRef.current.nickname,
-        character: optsRef.current.character,
-      });
-    };
+    // Optimistically mount a responsive local room while probing/connecting so buttons never feel dead
+    setIsLocalMode(false);
+    setStatus('connecting');
 
-    ws.onmessage = (event) => {
-      let msg: ServerWsMessage;
+    void probeBackendAvailable().then((hasBackend) => {
+      if (connectAttemptIdRef.current !== attemptId || intentionallyClosedRef.current) return;
+
+      if (!hasBackend) {
+        // Static deployment (e.g. Vercel without WebSocket backend): fall back cleanly without WS error spam
+        activateLocalRoom(roomCode, localOverrides);
+        return;
+      }
+
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      let ws: WebSocket;
       try {
-        msg = JSON.parse(String(event.data)) as ServerWsMessage;
+        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
       } catch {
+        activateLocalRoom(roomCode, localOverrides);
         return;
       }
+      wsRef.current = ws;
 
-      switch (msg.type) {
-        case 'room:joined':
-          setRoom(msg.room);
-          setYouId(msg.youId);
-          setMessages(msg.messages);
-          setMedia(msg.media);
-          setLastError(null);
-          break;
-        case 'room:error':
-          setLastError(msg.message);
-          optsRef.current.onError?.(msg.message);
-          if (msg.code === 'NOT_FOUND' || msg.code === 'ROOM_FULL' || msg.code === 'ROOM_LOCKED' || msg.code === 'INVALID_CODE') {
-            setStatus('error');
-          }
-          break;
-        case 'room:state':
-          setRoom(msg.room);
-          if (msg.room.tv.mode !== 'screen') {
-            setRemoteScreenStream(null);
-          }
-          break;
-        case 'player:joined':
-          setRoom((prev) => {
-            if (!prev) return prev;
-            if (prev.players.some((p) => p.id === msg.player.id)) {
-              return { ...prev, players: prev.players.map((p) => (p.id === msg.player.id ? msg.player : p)) };
+      const openTimeout = window.setTimeout(() => {
+        if (connectAttemptIdRef.current !== attemptId || everConnectedRef.current || intentionallyClosedRef.current) return;
+        ws.close();
+        activateLocalRoom(roomCode, localOverrides);
+      }, 3500);
+
+      ws.onopen = () => {
+        window.clearTimeout(openTimeout);
+        if (connectAttemptIdRef.current !== attemptId) {
+          ws.close();
+          return;
+        }
+        everConnectedRef.current = true;
+        setIsLocalMode(false);
+        setStatus('connected');
+        sendWs({
+          type: 'room:join',
+          roomCode,
+          userId: optsRef.current.userId,
+          nickname: optsRef.current.nickname,
+          character: optsRef.current.character,
+        });
+      };
+
+      ws.onmessage = (event) => {
+        let msg: ServerWsMessage;
+        try {
+          msg = JSON.parse(String(event.data)) as ServerWsMessage;
+        } catch {
+          return;
+        }
+
+        switch (msg.type) {
+          case 'room:joined':
+            setRoom(msg.room);
+            setYouId(msg.youId);
+            setMessages(msg.messages);
+            setMedia(msg.media);
+            setLastError(null);
+            break;
+          case 'room:error':
+            setLastError(msg.message);
+            optsRef.current.onError?.(msg.message);
+            if (msg.code === 'NOT_FOUND' || msg.code === 'ROOM_FULL' || msg.code === 'ROOM_LOCKED' || msg.code === 'INVALID_CODE') {
+              setStatus('error');
             }
-            return { ...prev, players: [...prev.players, msg.player] };
-          });
-          if (localAudioStreamRef.current) {
-            ensureVoicePeer(msg.player.id, true);
-          }
-          if (localScreenStreamRef.current) {
-            ensureScreenPeer(msg.player.id, true);
-          }
-          break;
-        case 'player:left':
-          setRoom((prev) => {
-            if (!prev) return prev;
-            const players = prev.players
-              .filter((p) => p.id !== msg.playerId)
-              .map((p) => (msg.newHostId && p.id === msg.newHostId ? { ...p, isHost: true } : p));
-            return { ...prev, hostId: msg.newHostId ?? prev.hostId, players };
-          });
-          voicePeersRef.current.get(msg.playerId)?.close();
-          voicePeersRef.current.delete(msg.playerId);
-          screenPeersRef.current.get(msg.playerId)?.close();
-          screenPeersRef.current.delete(msg.playerId);
-          break;
-        case 'player:updated':
-          setRoom((prev) => {
-            if (!prev) return prev;
-            return {
-              ...prev,
-              players: prev.players.map((p) => (p.id === msg.player.id ? msg.player : p)),
-            };
-          });
-          break;
-        case 'player:reaction':
-          setRoom((prev) => {
-            if (!prev) return prev;
-            return {
-              ...prev,
-              players: prev.players.map((p) =>
-                p.id === msg.playerId ? { ...p, lastReaction: { emoji: msg.emoji, timestamp: msg.timestamp } } : p,
-              ),
-            };
-          });
-          break;
-        case 'chat:message':
-          setMessages((prev) => (prev.some((m) => m.id === msg.message.id) ? prev : [...prev, msg.message]));
-          if (!chatOpenRef.current && msg.message.senderId !== optsRef.current.userId && msg.message.kind === 'chat') {
-            setUnreadCount((c) => c + 1);
-          }
-          break;
-        case 'media:added':
-          setMedia((prev) => (prev.some((m) => m.id === msg.item.id) ? prev : [msg.item, ...prev]));
-          break;
-        case 'media:removed':
-          setMedia((prev) => prev.filter((m) => m.id !== msg.mediaId));
-          break;
-        case 'webrtc:signal':
-          void handleSignal(msg.fromId, msg.channel, msg.payload);
-          break;
-      }
-    };
+            break;
+          case 'room:state':
+            setRoom(msg.room);
+            if (msg.room.tv.mode !== 'screen') {
+              setRemoteScreenStream(null);
+            }
+            break;
+          case 'player:joined':
+            setRoom((prev) => {
+              if (!prev) return prev;
+              if (prev.players.some((p) => p.id === msg.player.id)) {
+                return { ...prev, players: prev.players.map((p) => (p.id === msg.player.id ? msg.player : p)) };
+              }
+              return { ...prev, players: [...prev.players, msg.player] };
+            });
+            if (localAudioStreamRef.current) {
+              ensureVoicePeer(msg.player.id, true);
+            }
+            if (localScreenStreamRef.current) {
+              ensureScreenPeer(msg.player.id, true);
+            }
+            break;
+          case 'player:left':
+            setRoom((prev) => {
+              if (!prev) return prev;
+              const players = prev.players
+                .filter((p) => p.id !== msg.playerId)
+                .map((p) => (msg.newHostId && p.id === msg.newHostId ? { ...p, isHost: true } : p));
+              return { ...prev, hostId: msg.newHostId ?? prev.hostId, players };
+            });
+            voicePeersRef.current.get(msg.playerId)?.close();
+            voicePeersRef.current.delete(msg.playerId);
+            screenPeersRef.current.get(msg.playerId)?.close();
+            screenPeersRef.current.delete(msg.playerId);
+            break;
+          case 'player:updated':
+            setRoom((prev) => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                players: prev.players.map((p) => (p.id === msg.player.id ? msg.player : p)),
+              };
+            });
+            break;
+          case 'player:reaction':
+            setRoom((prev) => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                players: prev.players.map((p) =>
+                  p.id === msg.playerId ? { ...p, lastReaction: { emoji: msg.emoji, timestamp: msg.timestamp } } : p,
+                ),
+              };
+            });
+            break;
+          case 'chat:message':
+            setMessages((prev) => (prev.some((m) => m.id === msg.message.id) ? prev : [...prev, msg.message]));
+            if (!chatOpenRef.current && msg.message.senderId !== optsRef.current.userId && msg.message.kind === 'chat') {
+              setUnreadCount((c) => c + 1);
+            }
+            break;
+          case 'media:added':
+            setMedia((prev) => (prev.some((m) => m.id === msg.item.id) ? prev : [msg.item, ...prev]));
+            break;
+          case 'media:removed':
+            setMedia((prev) => prev.filter((m) => m.id !== msg.mediaId));
+            break;
+          case 'webrtc:signal':
+            void handleSignal(msg.fromId, msg.channel, msg.payload);
+            break;
+        }
+      };
 
-    ws.onclose = () => {
-      if (intentionallyClosedRef.current) {
-        setStatus('idle');
-        return;
-      }
-      if (targetRoomRef.current) {
-        setStatus('reconnecting');
-        reconnectTimerRef.current = window.setTimeout(() => {
-          if (targetRoomRef.current && !intentionallyClosedRef.current) {
-            connectToRoom(targetRoomRef.current);
-          }
-        }, 2500);
-      }
-    };
+      ws.onclose = () => {
+        window.clearTimeout(openTimeout);
+        if (connectAttemptIdRef.current !== attemptId) return;
+        if (intentionallyClosedRef.current) {
+          setStatus('idle');
+          return;
+        }
+        if (!everConnectedRef.current) {
+          activateLocalRoom(roomCode, localOverrides);
+          return;
+        }
+        if (targetRoomRef.current) {
+          setStatus('reconnecting');
+          reconnectTimerRef.current = window.setTimeout(() => {
+            if (targetRoomRef.current && !intentionallyClosedRef.current) {
+              connectToRoom(targetRoomRef.current);
+            }
+          }, 2500);
+        }
+      };
 
-    ws.onerror = () => {
-      setLastError('Connection interrupted. Attempting to reconnect...');
-    };
-  }, [ensureScreenPeer, ensureVoicePeer, handleSignal, sendWs]);
+      ws.onerror = () => {
+        if (!everConnectedRef.current) return;
+        setLastError('Connection interrupted. Attempting to reconnect...');
+      };
+    });
+  }, [activateLocalRoom, ensureScreenPeer, ensureVoicePeer, handleSignal, sendWs]);
 
   const leaveRoom = useCallback(() => {
+    connectAttemptIdRef.current += 1;
     intentionallyClosedRef.current = true;
     targetRoomRef.current = null;
     if (reconnectTimerRef.current) {
@@ -347,6 +559,7 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
     setRemoteScreenStream(null);
     setMicEnabled(false);
     setIsSharingScreen(false);
+    setIsLocalMode(false);
     cleanupPeerMaps();
     setRoom(null);
     setMessages([]);
@@ -362,13 +575,24 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
     }
   }, [opts.voiceVolume, peerVolumes]);
 
-  // Actions
+  // Actions — online server-authoritative when connected, responsive local state when in Solo (Offline) mode
   const toggleMic = useCallback(async () => {
     if (micEnabled) {
       localAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
       localAudioStreamRef.current = null;
       setMicEnabled(false);
-      sendWs({ type: 'player:voice', isMuted: true, isSpeaking: false });
+      if (!sendWs({ type: 'player:voice', isMuted: true, isSpeaking: false })) {
+        setRoom((prev) =>
+          prev
+            ? { ...prev, players: prev.players.map((p) => (p.id === youId ? { ...p, isMuted: true, isSpeaking: false } : p)) }
+            : prev,
+        );
+      }
+      return;
+    }
+
+    if (isLocalModeRef.current) {
+      optsRef.current.onError?.('Voice chat requires a live multiplayer server. Currently running in Solo (Offline) mode.');
       return;
     }
 
@@ -400,8 +624,21 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
     setIsSharingScreen(false);
     for (const pc of screenPeersRef.current.values()) pc.close();
     screenPeersRef.current.clear();
-    sendWs({ type: 'screen:status', isSharing: false });
-  }, [sendWs]);
+    if (!sendWs({ type: 'screen:status', isSharing: false })) {
+      setRoom((prev) =>
+        prev
+          ? {
+              ...prev,
+              players: prev.players.map((p) => (p.id === youId ? { ...p, isSharingScreen: false } : p)),
+              tv:
+                prev.tv.mode === 'screen'
+                  ? { ...prev.tv, mode: 'idle', screenSharerId: null, title: 'Standby — Cozy Rain Channel', isPlaying: false, updatedAt: Date.now() }
+                  : prev.tv,
+            }
+          : prev,
+      );
+    }
+  }, [sendWs, youId]);
 
   const startScreenShare = useCallback(async () => {
     if (!navigator.mediaDevices?.getDisplayMedia) {
@@ -416,17 +653,31 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
       localScreenStreamRef.current = stream;
       setLocalScreenStream(stream);
       setIsSharingScreen(true);
-      sendWs({ type: 'screen:status', isSharing: true });
+
+      const sent = sendWs({ type: 'screen:status', isSharing: true });
+      if (!sent) {
+        setRoom((prev) =>
+          prev
+            ? {
+                ...prev,
+                players: prev.players.map((p) => (p.id === youId ? { ...p, isSharingScreen: true } : p)),
+                tv: { ...prev.tv, mode: 'screen', screenSharerId: youId, title: 'Local Screen Share', isPlaying: true, updatedAt: Date.now() },
+              }
+            : prev,
+        );
+      }
 
       const track = stream.getVideoTracks()[0];
       if (track) {
         track.onended = () => stopScreenShare();
       }
 
-      const currentPlayers = room?.players ?? [];
-      for (const p of currentPlayers) {
-        if (p.id !== youId) {
-          ensureScreenPeer(p.id, true);
+      if (sent) {
+        const currentPlayers = room?.players ?? [];
+        for (const p of currentPlayers) {
+          if (p.id !== youId) {
+            ensureScreenPeer(p.id, true);
+          }
         }
       }
     } catch {
@@ -438,9 +689,48 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
     setPeerVolumes((prev) => ({ ...prev, [peerId]: volume }));
   }, []);
 
-  const sendChat = useCallback((text: string) => sendWs({ type: 'chat:send', text }), [sendWs]);
-  const sendEmote = useCallback((action: EmoteType) => sendWs({ type: 'player:emote', action }), [sendWs]);
-  const sendReaction = useCallback((emoji: string) => sendWs({ type: 'player:reaction', emoji }), [sendWs]);
+  const sendChat = useCallback((text: string) => {
+    const clean = sanitizeChatText(text);
+    if (!clean) return;
+    if (sendWs({ type: 'chat:send', text: clean })) return;
+    const msg: ChatMessage = {
+      id: makeLocalId('msg'),
+      roomCode: room?.code || 'RAINY1',
+      senderId: youId,
+      senderName: optsRef.current.nickname,
+      text: clean,
+      kind: 'chat',
+      timestamp: Date.now(),
+    };
+    setMessages((prev) => [...prev, msg]);
+  }, [room?.code, sendWs, youId]);
+
+  const sendEmote = useCallback((action: EmoteType) => {
+    if (!ALLOWED_EMOTES.includes(action)) return;
+    if (sendWs({ type: 'player:emote', action })) return;
+    setRoom((prev) =>
+      prev
+        ? { ...prev, players: prev.players.map((p) => (p.id === youId ? { ...p, action } : p)) }
+        : prev,
+    );
+  }, [sendWs, youId]);
+
+  const sendReaction = useCallback((emoji: string) => {
+    if (!ALLOWED_EMOJIS.includes(emoji)) return;
+    if (sendWs({ type: 'player:reaction', emoji })) return;
+    const timestamp = Date.now();
+    setRoom((prev) =>
+      prev
+        ? {
+            ...prev,
+            players: prev.players.map((p) =>
+              p.id === youId ? { ...p, lastReaction: { emoji, timestamp } } : p,
+            ),
+          }
+        : prev,
+    );
+  }, [sendWs, youId]);
+
   const movePlayer = useCallback((x: number, y: number, z: number, rotationY: number, seatIndex: number, action: EmoteType) => {
     setRoom((prev) => {
       if (!prev) return prev;
@@ -453,20 +743,128 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
   }, [sendWs, youId]);
 
   const updateCharacter = useCallback((nickname: string, character: CharacterConfig) => {
-    sendWs({ type: 'player:character', nickname, character });
+    const cleanName = sanitizeNickname(nickname);
+    const cleanChar = sanitizeCharacter(character);
+    if (sendWs({ type: 'player:character', nickname: cleanName, character: cleanChar })) return;
+    setRoom((prev) =>
+      prev
+        ? {
+            ...prev,
+            players: prev.players.map((p) => (p.id === youId ? { ...p, nickname: cleanName, character: cleanChar } : p)),
+          }
+        : prev,
+    );
+  }, [sendWs, youId]);
+
+  const updateTv = useCallback((patch: Partial<TVState>) => {
+    if (sendWs({ type: 'tv:update', patch })) return;
+    setRoom((prev) => {
+      if (!prev) return prev;
+      const next: TVState = {
+        ...prev.tv,
+        ...patch,
+        volume: patch.volume !== undefined ? clamp(patch.volume, 0, 1) : prev.tv.volume,
+        updatedAt: Date.now(),
+      };
+      return { ...prev, tv: next };
+    });
   }, [sendWs]);
 
-  const updateTv = useCallback((patch: Partial<TVState>) => sendWs({ type: 'tv:update', patch }), [sendWs]);
-  const updateRadio = useCallback((patch: Partial<RadioState>) => sendWs({ type: 'radio:update', patch }), [sendWs]);
-  const updateLamp = useCallback((patch: Partial<LampState>) => sendWs({ type: 'lamp:update', patch }), [sendWs]);
-  const updateWindow = useCallback((patch: Partial<WindowState>) => sendWs({ type: 'window:update', patch }), [sendWs]);
-  const wipeWindow = useCallback((x: number, y: number, r = 0.09) => sendWs({ type: 'window:wipe', x, y, r }), [sendWs]);
-  const updateTable = useCallback((patch: Partial<TableState>) => sendWs({ type: 'table:update', patch }), [sendWs]);
-  const updateTimeOfDay = useCallback((timeOfDay: TimeOfDay) => sendWs({ type: 'time:update', timeOfDay }), [sendWs]);
-  const updateSettings = useCallback((patch: Partial<RoomSettings>) => sendWs({ type: 'settings:update', patch }), [sendWs]);
+  const updateRadio = useCallback((patch: Partial<RadioState>) => {
+    if (sendWs({ type: 'radio:update', patch })) return;
+    setRoom((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        radio: {
+          ...prev.radio,
+          ...patch,
+          volume: patch.volume !== undefined ? clamp(patch.volume, 0, 1) : prev.radio.volume,
+        },
+      };
+    });
+  }, [sendWs]);
+
+  const updateLamp = useCallback((patch: Partial<LampState>) => {
+    if (sendWs({ type: 'lamp:update', patch })) return;
+    setRoom((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        lamp: {
+          ...prev.lamp,
+          ...patch,
+          intensity: patch.intensity !== undefined ? clamp(patch.intensity, 0.1, 1.8) : prev.lamp.intensity,
+          warmth: patch.warmth !== undefined ? clamp(patch.warmth, 0, 1) : prev.lamp.warmth,
+        },
+      };
+    });
+  }, [sendWs]);
+
+  const updateWindow = useCallback((patch: Partial<WindowState>) => {
+    if (sendWs({ type: 'window:update', patch })) return;
+    setRoom((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        window: {
+          ...prev.window,
+          ...patch,
+          fogLevel: patch.fogLevel !== undefined ? clamp(patch.fogLevel, 0, 1) : prev.window.fogLevel,
+          rainIntensity: patch.rainIntensity !== undefined ? clamp(patch.rainIntensity, 0, 1) : prev.window.rainIntensity,
+          curtainOpen: patch.curtainOpen !== undefined ? clamp(patch.curtainOpen, 0, 1) : prev.window.curtainOpen,
+          wipeSeed: prev.window.wipeSeed + 1,
+        },
+      };
+    });
+  }, [sendWs]);
+
+  const wipeWindow = useCallback((x: number, y: number, r = 0.09) => {
+    if (sendWs({ type: 'window:wipe', x, y, r })) return;
+    setRoom((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        window: {
+          ...prev.window,
+          clearedPatches: appendClearedPatch(prev.window.clearedPatches, x, y, r),
+          wipeSeed: prev.window.wipeSeed + 1,
+        },
+      };
+    });
+  }, [sendWs]);
+
+  const updateTable = useCallback((patch: Partial<TableState>) => {
+    if (sendWs({ type: 'table:update', patch })) return;
+    setRoom((prev) => (prev ? { ...prev, table: { ...prev.table, ...patch } } : prev));
+  }, [sendWs]);
+
+  const updateTimeOfDay = useCallback((timeOfDay: TimeOfDay) => {
+    if (sendWs({ type: 'time:update', timeOfDay })) return;
+    setRoom((prev) => (prev ? { ...prev, timeOfDay } : prev));
+  }, [sendWs]);
+
+  const updateSettings = useCallback((patch: Partial<RoomSettings>) => {
+    if (sendWs({ type: 'settings:update', patch })) return;
+    setRoom((prev) => (prev ? { ...prev, settings: { ...prev.settings, ...patch } } : prev));
+  }, [sendWs]);
+
+  const addLocalMedia = useCallback((item: SharedMediaItem) => {
+    setMedia((prev) => (prev.some((m) => m.id === item.id) ? prev : [item, ...prev]));
+  }, []);
+
+  const removeLocalMedia = useCallback((mediaId: string) => {
+    setMedia((prev) => prev.filter((m) => m.id !== mediaId));
+    setRoom((prev) =>
+      prev && prev.tv.activeMediaId === mediaId
+        ? { ...prev, tv: { ...prev.tv, mode: 'idle', activeMediaId: null, title: 'Standby — Cozy Rain Channel' } }
+        : prev,
+    );
+  }, []);
 
   useEffect(() => {
     return () => {
+      connectAttemptIdRef.current += 1;
       intentionallyClosedRef.current = true;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       wsRef.current?.close();
@@ -478,6 +876,7 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
 
   return {
     status,
+    isLocalMode,
     room,
     messages,
     media,
@@ -509,5 +908,7 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
     updateTable,
     updateTimeOfDay,
     updateSettings,
+    addLocalMedia,
+    removeLocalMedia,
   };
 }

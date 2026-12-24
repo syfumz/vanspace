@@ -41,6 +41,7 @@ interface HudDockProps {
   onOpenSettings: () => void;
   onToggleFullscreen: () => void;
   onLeave: () => void;
+  onNotify?: (msg: string) => void;
 }
 
 const CAMERA_LABELS: Array<{ id: CameraPreset; label: string }> = [
@@ -69,6 +70,7 @@ export function HudDock({
   onOpenSettings,
   onToggleFullscreen,
   onLeave,
+  onNotify,
 }: HudDockProps) {
   const [copied, setCopied] = useState(false);
   const [showEmotes, setShowEmotes] = useState(false);
@@ -78,11 +80,33 @@ export function HudDock({
     if (!room) return;
     const url = `${window.location.origin}?room=${room.code}`;
     try {
-      await navigator.clipboard.writeText(url);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        throw new Error('Clipboard API unavailable');
+      }
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      // ignore
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = url;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (ok) {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 1800);
+        } else {
+          onNotify?.(`Copy link manually: ${url}`);
+        }
+      } catch {
+        onNotify?.(`Copy link manually: ${url}`);
+      }
     }
   };
 
@@ -90,9 +114,11 @@ export function HudDock({
     status === 'reconnecting'
       ? 'Reconnecting...'
       : status === 'connecting'
-      ? 'Joining...'
+      ? 'Connecting...'
+      : status === 'local'
+      ? 'Solo (Offline)'
       : status === 'error'
-      ? 'Disconnected'
+      ? 'Offline'
       : room
       ? `${room.players.length}/${room.settings.maxPlayers}`
       : 'Solo';

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   appendClearedPatch,
+  buildYouTubeEmbedUrl,
   canJoinRoom,
   clamp,
   computeEffectiveFog,
@@ -18,6 +19,7 @@ import {
   sanitizeChatText,
   sanitizeNickname,
 } from './validation';
+import { computeQuadMatrix3d } from './homography';
 
 test('generateRoomCode produces expected length and allowed alphabet', () => {
   const code = generateRoomCode(6, () => 0.1);
@@ -89,4 +91,49 @@ test('media mime and URL safety validators work correctly', () => {
   assert.equal(isSafeHttpOrRelativeUrl('//evil.com/x.png'), false);
   assert.equal(clamp(NaN, 0, 1), 0);
   assert.equal(formatPlaybackTime(125), '2:05');
+});
+
+test('buildYouTubeEmbedUrl generates safe embed URLs with origin and enablejsapi', () => {
+  const url = buildYouTubeEmbedUrl('jfKfPfyJRdk', {
+    origin: 'https://vanspace.vercel.app',
+    autoplay: true,
+    start: 42.8,
+  });
+  assert.ok(url);
+  const parsed = new URL(url!);
+  assert.equal(parsed.origin, 'https://www.youtube.com');
+  assert.equal(parsed.pathname, '/embed/jfKfPfyJRdk');
+  assert.equal(parsed.searchParams.get('enablejsapi'), '1');
+  assert.equal(parsed.searchParams.get('autoplay'), '1');
+  assert.equal(parsed.searchParams.get('start'), '42');
+  assert.equal(parsed.searchParams.get('origin'), 'https://vanspace.vercel.app');
+  assert.equal(buildYouTubeEmbedUrl('bad-id'), null);
+});
+
+test('computeQuadMatrix3d produces exact identity transform for unwarped rectangle and rejects degenerate quads', () => {
+  const m = computeQuadMatrix3d(640, 360, [
+    { x: 0, y: 0 },
+    { x: 640, y: 0 },
+    { x: 640, y: 360 },
+    { x: 0, y: 360 },
+  ]);
+  assert.ok(m);
+  assert.match(m!, /^matrix3d\(/);
+  assert.equal(m, 'matrix3d(1.00000000,0,0,0,0,1.00000000,0,0,0,0,1.00000000,0,0,0,0,1.00000000)');
+
+  const warped = computeQuadMatrix3d(640, 360, [
+    { x: 100, y: 80 },
+    { x: 520, y: 95 },
+    { x: 500, y: 320 },
+    { x: 120, y: 310 },
+  ]);
+  assert.ok(warped && warped.startsWith('matrix3d('));
+
+  const collapsed = computeQuadMatrix3d(640, 360, [
+    { x: 10, y: 10 },
+    { x: 10, y: 10 },
+    { x: 10, y: 10 },
+    { x: 10, y: 10 },
+  ]);
+  assert.equal(collapsed, null);
 });

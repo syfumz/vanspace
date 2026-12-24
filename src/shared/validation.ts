@@ -146,7 +146,7 @@ export function extractYouTubeVideoId(rawUrl: string): string | null {
   }
 
   if (host === 'youtube.com' || host === 'youtube-nocookie.com' || host === 'music.youtube.com') {
-    const vParam = url.searchParams.get('v');
+    const vParam = url.searchParams.get('v') || url.searchParams.get('vi');
     if (vParam && YT_ID_RE.test(vParam)) return vParam;
 
     const match = url.pathname.match(/^\/(embed|shorts|live|v)\/([A-Za-z0-9_-]{11})/);
@@ -154,6 +154,38 @@ export function extractYouTubeVideoId(rawUrl: string): string | null {
   }
 
   return null;
+}
+
+/**
+ * Builds an official YouTube embed URL with the current origin and JS API enabled.
+ */
+export function buildYouTubeEmbedUrl(
+  videoId: string,
+  opts: { origin?: string; autoplay?: boolean; start?: number } = {},
+): string | null {
+  const cleanId = String(videoId || '').trim();
+  if (!YT_ID_RE.test(cleanId)) return null;
+
+  const params = new URLSearchParams({
+    enablejsapi: '1',
+    playsinline: '1',
+    rel: '0',
+    modestbranding: '1',
+    controls: '1',
+    fs: '1',
+    iv_load_policy: '3',
+  });
+
+  if (opts.autoplay) params.set('autoplay', '1');
+  if (typeof opts.start === 'number' && Number.isFinite(opts.start) && opts.start > 0) {
+    params.set('start', String(Math.floor(opts.start)));
+  }
+  if (opts.origin && /^https?:\/\//i.test(opts.origin)) {
+    params.set('origin', opts.origin);
+    params.set('widget_referrer', opts.origin);
+  }
+
+  return `https://www.youtube.com/embed/${cleanId}?${params.toString()}`;
 }
 
 export function isAllowedMediaMime(mime: string): boolean {

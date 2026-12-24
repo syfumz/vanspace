@@ -6,6 +6,7 @@ import type {
   InteractiveTarget,
   PlayerState,
   RoomState,
+  TimeOfDay,
   UserPreferences,
   UserProfile,
 } from './shared/types';
@@ -20,7 +21,8 @@ import {
 } from './utils/storage';
 import { VanAudioEngine } from './utils/audioEngine';
 import { useMultiplayer } from './hooks/useMultiplayer';
-import { VanViewport } from './components/VanViewport';
+import { TV_OVERLAY_HEIGHT, TV_OVERLAY_WIDTH, VanViewport } from './components/VanViewport';
+import { TvYouTubePlayer, type YTPlayerHandle } from './components/TvYouTubePlayer';
 import { MainMenu } from './components/MainMenu';
 import {
   AboutModal,
@@ -41,6 +43,14 @@ const DEFAULT_PUBLIC_ROOM = 'RAINY1';
 type TitleModal = 'none' | 'create' | 'join' | 'public' | 'character' | 'settings' | 'about';
 type ActivePanel = 'none' | 'chat' | 'media' | 'atmosphere' | 'character' | 'privacy';
 
+interface WebKitDocument extends Document {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+}
+interface WebKitElement extends HTMLElement {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+}
+
 export default function App() {
   const [profile, setProfile] = useState<UserProfile>(() => loadLocalProfile());
   const [prefs, setPrefs] = useState<UserPreferences>(() => loadPreferences());
@@ -55,9 +65,16 @@ export default function App() {
   const [dismissLandscape, setDismissLandscape] = useState(false);
   const [previewChar, setPreviewChar] = useState<CharacterConfig | null>(null);
   const [mediaImageEl, setMediaImageEl] = useState<HTMLImageElement | null>(null);
+  const [screenVideoEl, setScreenVideoEl] = useState<HTMLVideoElement | null>(null);
+
+  // Persistent YouTube TV state so playback continues when MediaPanel is closed
+  const [ytError, setYtError] = useState<string | null>(null);
+  const [ytPlayerHandle, setYtPlayerHandle] = useState<YTPlayerHandle | null>(null);
+  const [tvSeekNonce, setTvSeekNonce] = useState(0);
+  const [tvSeekTarget, setTvSeekTarget] = useState(0);
 
   const audioRef = useRef<VanAudioEngine | null>(null);
-  const screenVideoElRef = useRef<HTMLVideoElement | null>(null);
+  const tvOverlayRef = useRef<HTMLDivElement | null>(null);
   const seatCycleRef = useRef(0);
 
   if (!audioRef.current) {
@@ -108,18 +125,19 @@ export default function App() {
 
   // Keep hidden video element fed for 3D TV screen-share WebGL VideoTexture
   useEffect(() => {
-    if (!screenVideoElRef.current) {
-      const el = document.createElement('video');
-      el.autoplay = true;
-      el.playsInline = true;
-      el.muted = true;
-      screenVideoElRef.current = el;
-    }
     if (mp.activeScreenStream) {
-      screenVideoElRef.current.srcObject = mp.activeScreenStream;
-      void screenVideoElRef.current.play().catch(() => {});
-    } else {
-      screenVideoElRef.current.srcObject = null;
+      let el = screenVideoEl;
+      if (!el) {
+        el = document.createElement('video');
+        el.autoplay = true;
+        el.playsInline = true;
+        el.muted = true;
+        setScreenVideoEl(el);
+      }
+      el.srcObject = mp.activeScreenStream;
+      void el.play().catch(() => {});
+    } else if (screenVideoEl) {
+      screenVideoEl.srcObject = null;
     }
   }, [mp.activeScreenStream]);
 
@@ -135,17 +153,27 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toastError]);
 
-  // Enter room helper
-  const enterRoom = useCallback((code: string, fromUserGesture = true) => {
-    if (fromUserGesture) {
-      audioRef.current?.unlock();
-      audioRef.current?.playSfx('soft');
+  // Clear stale YouTube error when TV returns to standby / switches away from YouTube
+  useEffect(() => {
+    if (!mp.room || mp.room.tv.mode !== 'youtube' || !mp.room.tv.videoId) {
+      setYtError(null);
     }
-    setTitleModal('none');
-    setActivePanel('none');
-    setMode('playing');
-    mp.connectToRoom(normalizeRoomCode(code));
-  }, [mp.connectToRoom]);
+  }, [mp.room?.tv.mode, mp.room?.tv.videoId]);
+
+  // Enter room helper
+  const enterRoom = useCallback(
+    (code: string, fromUserGesture = true, localOpts?: { name?: string; timeOfDay?: TimeOfDay; forceLocal?: boolean }) => {
+      if (fromUserGesture) {
+        audioRef.current?.unlock();
+        audioRef.current?.playSfx('soft');
+      }
+      setTitleModal('none');
+      setActivePanel('none');
+      setMode('playing');
+      mp.connectToRoom(normalizeRoomCode(code), localOpts);
+    },
+    [mp.connectToRoom],
+  );
 
   // Handle ?autostart=1 or ?room=CODE invite links on mount
   useEffect(() => {
@@ -159,11 +187,28 @@ export default function App() {
     }
   }, []);
 
-  // Keyboard shortcuts (Enter/Space on title, H to toggle HUD in van, Escape closes panel)
+  // Keyboard shortcuts (Enter/Space on title, H to toggle HUD in van, Escape closes modals/panels)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+
+      if (e.key === 'Escape') {
+        if (titleModal !== 'none') {
+          setPreviewChar(null);
+          setTitleModal('none');
+          return;
+        }
+        if (showSettingsInVan) {
+          setShowSettingsInVan(false);
+          return;
+        }
+        if (activePanel !== 'none') {
+          setPreviewChar(null);
+          setActivePanel('none');
+          return;
+        }
+      }
 
       if (mode === 'title' && titleModal === 'none' && !inInput && (e.key === 'Enter' || e.key === ' ')) {
         e.preventDefault();
@@ -171,31 +216,47 @@ export default function App() {
         return;
       }
 
-      if (mode === 'playing' && !inInput) {
-        if (e.key === 'h' || e.key === 'H') {
-          setHudHidden((h) => !h);
-        } else if (e.key === 'Escape') {
-          if (showSettingsInVan) setShowSettingsInVan(false);
-          else if (activePanel !== 'none') setActivePanel('none');
-        }
+      if (mode === 'playing' && !inInput && (e.key === 'h' || e.key === 'H')) {
+        setHudHidden((h) => !h);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activePanel, enterRoom, mode, showSettingsInVan, titleModal]);
 
-  // Fullscreen listener
+  // Fullscreen listener (standard + WebKit prefix)
   useEffect(() => {
-    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const wkDoc = document as WebKitDocument;
+    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement || wkDoc.webkitFullscreenElement));
     document.addEventListener('fullscreenchange', onFs);
-    return () => document.removeEventListener('fullscreenchange', onFs);
+    document.addEventListener('webkitfullscreenchange', onFs);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFs);
+      document.removeEventListener('webkitfullscreenchange', onFs);
+    };
   }, []);
 
-  const toggleFullscreen = () => {
-    if (!document.fullscreenElement) {
-      void document.documentElement.requestFullscreen?.().catch(() => {});
-    } else {
-      void document.exitFullscreen?.().catch(() => {});
+  const toggleFullscreen = async () => {
+    const wkDoc = document as WebKitDocument;
+    const wkRoot = document.documentElement as WebKitElement;
+    try {
+      if (!document.fullscreenElement && !wkDoc.webkitFullscreenElement) {
+        if (wkRoot.requestFullscreen) {
+          await wkRoot.requestFullscreen();
+        } else if (wkRoot.webkitRequestFullscreen) {
+          await wkRoot.webkitRequestFullscreen();
+        } else {
+          showError('Fullscreen mode is not supported by this browser.');
+        }
+      } else {
+        if (document.exitFullscreen) {
+          await document.exitFullscreen();
+        } else if (wkDoc.webkitExitFullscreen) {
+          await wkDoc.webkitExitFullscreen();
+        }
+      }
+    } catch {
+      showError('Fullscreen could not be toggled in this browser or embedded window.');
     }
   };
 
@@ -204,6 +265,8 @@ export default function App() {
     setActivePanel('none');
     setShowSettingsInVan(false);
     setHudHidden(false);
+    setYtError(null);
+    setMediaImageEl(null);
     setMode('title');
   };
 
@@ -217,63 +280,7 @@ export default function App() {
     }
   }, [mode, mp.updateCharacter, profile]);
 
-  const youPlayer = mp.room?.players.find((p) => p.id === mp.youId) ?? null;
-  const isHost = Boolean(youPlayer?.isHost || (mp.room && mp.room.hostId === mp.youId));
-  const isSeated = (youPlayer?.seatIndex ?? -1) >= 0;
-
-  const canControlTv = !mp.room || isHost || mp.room.settings.allowGuestTVControl;
-  const canShareScreen = !mp.room || isHost || mp.room.settings.allowGuestScreenShare;
-  const canControlRadio = !mp.room || isHost || mp.room.settings.allowGuestRadio;
-  const canControlAtmosphere = !mp.room || isHost || mp.room.settings.allowGuestAtmosphere;
-
-  const toggleSit = useCallback((preferredSeat?: number) => {
-    audioRef.current?.playSfx('sit');
-    if (isSeated && preferredSeat === undefined) {
-      mp.movePlayer(STANDING_SPOT.x, 0, STANDING_SPOT.z, STANDING_SPOT.rotationY, -1, 'idle');
-      return;
-    }
-    const idx = preferredSeat !== undefined ? preferredSeat : (seatCycleRef.current++ % 3);
-    const seat = SEATS[idx] ?? SEATS[0];
-    mp.movePlayer(seat.x, seat.y, seat.z, seat.rotationY, seat.index, 'sit');
-  }, [isSeated, mp.movePlayer]);
-
-  // Interactive 3D object handler
-  const handleSceneInteract = useCallback((target: InteractiveTarget, uv?: { x: number; y: number }) => {
-    audioRef.current?.unlock();
-    if (target === 'tv') {
-      audioRef.current?.playSfx('soft');
-      setActivePanel('media');
-    } else if (target === 'radio') {
-      audioRef.current?.playSfx('switch');
-      if (mp.room && canControlRadio) {
-        mp.updateRadio({ isPlaying: !mp.room.radio.isPlaying });
-      }
-      setActivePanel('atmosphere');
-    } else if (target === 'lamp') {
-      audioRef.current?.playSfx('switch');
-      if (mp.room && canControlAtmosphere) {
-        mp.updateLamp({ isOn: !mp.room.lamp.isOn });
-      }
-    } else if (target === 'sofa') {
-      if (isSeated) toggleSit();
-      else toggleSit(seatCycleRef.current++ % 3);
-    } else if (target === 'passengerSeat') {
-      toggleSit(3);
-    } else if (target === 'table') {
-      audioRef.current?.playSfx('mug');
-      if (mp.room) {
-        mp.updateTable({
-          lanternOn: !mp.room.table.lanternOn,
-          mugSteam: !mp.room.table.mugSteam || true,
-        });
-      }
-    } else if (target === 'window' && uv) {
-      audioRef.current?.playSfx('wipe');
-      mp.wipeWindow(uv.x, uv.y, 0.1);
-    }
-  }, [canControlAtmosphere, canControlRadio, isSeated, mp, toggleSit]);
-
-  // Fallback preview room & character shown while on Title screen so the 3D van always feels alive
+  // Fallback preview room & character shown while on Title screen or during initial connect handshake
   const previewPlayers = useMemo<PlayerState[]>(() => {
     if (mode === 'playing' && mp.room) {
       return mp.room.players.map((p) =>
@@ -344,6 +351,69 @@ export default function App() {
 
   const displayedRoom = mode === 'playing' && mp.room ? mp.room : fallbackRoom;
 
+  const youPlayer = displayedRoom.players.find((p) => p.id === mp.youId) ?? null;
+  const isHost = Boolean(youPlayer?.isHost || displayedRoom.hostId === mp.youId);
+  const isSeated = (youPlayer?.seatIndex ?? -1) >= 0;
+
+  const canControlTv = !mp.room || isHost || mp.room.settings.allowGuestTVControl;
+  const canShareScreen = !mp.room || isHost || mp.room.settings.allowGuestScreenShare;
+  const canControlRadio = !mp.room || isHost || mp.room.settings.allowGuestRadio;
+  const canControlAtmosphere = !mp.room || isHost || mp.room.settings.allowGuestAtmosphere;
+
+  const toggleSit = useCallback((preferredSeat?: number) => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('sit');
+    if (isSeated && preferredSeat === undefined) {
+      mp.movePlayer(STANDING_SPOT.x, 0, STANDING_SPOT.z, STANDING_SPOT.rotationY, -1, 'idle');
+      return;
+    }
+    const idx = preferredSeat !== undefined ? preferredSeat : (seatCycleRef.current++ % 3);
+    const seat = SEATS[idx] ?? SEATS[0];
+    mp.movePlayer(seat.x, seat.y, seat.z, seat.rotationY, seat.index, 'sit');
+  }, [isSeated, mp.movePlayer]);
+
+  // Interactive 3D object handler
+  const handleSceneInteract = useCallback((target: InteractiveTarget, uv?: { x: number; y: number }) => {
+    audioRef.current?.unlock();
+    if (target === 'tv') {
+      audioRef.current?.playSfx('soft');
+      setActivePanel('media');
+    } else if (target === 'radio') {
+      audioRef.current?.playSfx('switch');
+      if (canControlRadio) {
+        mp.updateRadio({ isPlaying: !displayedRoom.radio.isPlaying });
+      }
+      setActivePanel('atmosphere');
+    } else if (target === 'lamp') {
+      audioRef.current?.playSfx('switch');
+      if (canControlAtmosphere) {
+        mp.updateLamp({ isOn: !displayedRoom.lamp.isOn });
+      }
+    } else if (target === 'sofa') {
+      if (isSeated) toggleSit();
+      else toggleSit(seatCycleRef.current++ % 3);
+    } else if (target === 'passengerSeat') {
+      toggleSit(3);
+    } else if (target === 'table') {
+      audioRef.current?.playSfx('mug');
+      mp.updateTable({
+        lanternOn: !displayedRoom.table.lanternOn,
+        mugSteam: !displayedRoom.table.mugSteam,
+      });
+    } else if (target === 'window' && uv) {
+      audioRef.current?.playSfx('wipe');
+      mp.wipeWindow(uv.x, uv.y, 0.1);
+    }
+  }, [canControlAtmosphere, canControlRadio, displayedRoom.lamp.isOn, displayedRoom.radio.isPlaying, displayedRoom.table.lanternOn, displayedRoom.table.mugSteam, isSeated, mp, toggleSit]);
+
+  const handleSeekTv = useCallback((seconds: number) => {
+    setTvSeekTarget(seconds);
+    setTvSeekNonce((n) => n + 1);
+  }, []);
+
+  const showYoutubePlayer = mode === 'playing' && displayedRoom.tv.mode === 'youtube' && Boolean(displayedRoom.tv.videoId);
+  const tvInteractive = !showSettingsInVan && activePanel !== 'privacy' && activePanel !== 'character';
+
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#14100e]">
       {/* Isolated Full-Bleed 3D Camper Van Viewport */}
@@ -356,11 +426,54 @@ export default function App() {
         quality={prefs.quality}
         cameraSensitivity={prefs.cameraSensitivity}
         showPlayerLabels={prefs.showPlayerLabels}
-        screenVideoEl={screenVideoElRef.current}
+        screenVideoEl={screenVideoEl}
         mediaImageEl={mediaImageEl}
+        tvOverlayRef={tvOverlayRef}
         onInteract={handleSceneInteract}
         onWipeWindow={(uv) => mp.wipeWindow(uv.x, uv.y, 0.085)}
       />
+
+      {/* Persistent live YouTube player mapped pixel-accurately onto the 3D TV screen inside the van */}
+      <div
+        ref={tvOverlayRef}
+        data-testid="tv-youtube-overlay"
+        style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          width: `${TV_OVERLAY_WIDTH}px`,
+          height: `${TV_OVERLAY_HEIGHT}px`,
+          transformOrigin: '0 0',
+          visibility: 'hidden',
+          opacity: 0,
+          zIndex: 10,
+          pointerEvents: showYoutubePlayer && tvInteractive ? 'auto' : 'none',
+          willChange: 'transform',
+          overflow: 'hidden',
+          borderRadius: '2px',
+          backgroundColor: '#090807',
+        }}
+      >
+        {showYoutubePlayer && displayedRoom.tv.videoId && (
+          <TvYouTubePlayer
+            videoId={displayedRoom.tv.videoId}
+            isPlaying={displayedRoom.tv.isPlaying}
+            volume={prefs.audio.muted ? 0 : displayedRoom.tv.volume * prefs.audio.video}
+            startSeconds={
+              tvSeekNonce > 0
+                ? tvSeekTarget
+                : Math.floor(
+                    displayedRoom.tv.currentTime +
+                      (displayedRoom.tv.isPlaying ? Math.max(0, (Date.now() - displayedRoom.tv.updatedAt) / 1000) : 0),
+                  )
+            }
+            seekNonce={tvSeekNonce}
+            interactive={tvInteractive}
+            onError={setYtError}
+            onPlayerHandle={setYtPlayerHandle}
+          />
+        )}
+      </div>
 
       {/* Title / Main Menu Overlay */}
       {mode === 'title' && (
@@ -378,13 +491,17 @@ export default function App() {
 
       {/* Title Modals */}
       {mode === 'title' && titleModal === 'create' && (
-        <CreateRoomModal hostId={profile.id} onClose={() => setTitleModal('none')} onRoomCreated={enterRoom} />
+        <CreateRoomModal
+          hostId={profile.id}
+          onClose={() => setTitleModal('none')}
+          onRoomCreated={(code, localOpts) => enterRoom(code, true, localOpts)}
+        />
       )}
       {mode === 'title' && titleModal === 'join' && (
-        <JoinRoomModal onClose={() => setTitleModal('none')} onJoin={enterRoom} />
+        <JoinRoomModal onClose={() => setTitleModal('none')} onJoin={(code) => enterRoom(code, true)} />
       )}
       {mode === 'title' && titleModal === 'public' && (
-        <PublicRoomsModal onClose={() => setTitleModal('none')} onJoin={enterRoom} />
+        <PublicRoomsModal onClose={() => setTitleModal('none')} onJoin={(code) => enterRoom(code, true)} />
       )}
       {mode === 'title' && titleModal === 'character' && (
         <CharacterEditor
@@ -409,7 +526,7 @@ export default function App() {
       {mode === 'playing' && (
         <>
           <HudDock
-            room={mp.room}
+            room={displayedRoom}
             status={mp.status}
             cameraPreset={cameraPreset}
             isSeated={isSeated}
@@ -437,14 +554,15 @@ export default function App() {
               setActivePanel(panel);
             }}
             onOpenSettings={() => setShowSettingsInVan(true)}
-            onToggleFullscreen={toggleFullscreen}
+            onToggleFullscreen={() => void toggleFullscreen()}
             onLeave={leaveToMenu}
+            onNotify={showError}
           />
 
           {activePanel === 'chat' && (
             <ChatDrawer
               messages={mp.messages}
-              players={mp.room?.players ?? []}
+              players={displayedRoom.players}
               youId={mp.youId}
               peerVolumes={mp.peerVolumes}
               onClose={() => setActivePanel('none')}
@@ -455,34 +573,40 @@ export default function App() {
             />
           )}
 
-          {activePanel === 'media' && mp.room && (
+          {activePanel === 'media' && (
             <MediaPanel
-              roomCode={mp.room.code}
+              roomCode={displayedRoom.code}
               uploaderId={mp.youId}
               uploaderName={profile.nickname}
-              tv={mp.room.tv}
+              isLocalMode={mp.isLocalMode}
+              tv={displayedRoom.tv}
               media={mp.media}
               canControlTv={canControlTv}
               canShareScreen={canShareScreen}
-              videoMasterVolume={prefs.audio.muted ? 0 : prefs.audio.video}
               isSharingScreen={mp.isSharingScreen}
               activeScreenStream={mp.activeScreenStream}
+              ytError={ytError}
+              ytPlayerHandle={ytPlayerHandle}
+              onFocusTvCamera={() => setCameraPreset('cinema')}
               onClose={() => setActivePanel('none')}
               onUpdateTv={mp.updateTv}
+              onSeekTv={handleSeekTv}
               onStartScreenShare={() => void mp.startScreenShare()}
               onStopScreenShare={mp.stopScreenShare}
+              onAddLocalMedia={mp.addLocalMedia}
+              onRemoveLocalMedia={mp.removeLocalMedia}
               onMediaImageLoaded={setMediaImageEl}
               onError={showError}
             />
           )}
 
-          {activePanel === 'atmosphere' && mp.room && (
+          {activePanel === 'atmosphere' && (
             <AtmospherePanel
-              timeOfDay={mp.room.timeOfDay}
-              lamp={mp.room.lamp}
-              radio={mp.room.radio}
-              windowState={mp.room.window}
-              table={mp.room.table}
+              timeOfDay={displayedRoom.timeOfDay}
+              lamp={displayedRoom.lamp}
+              radio={displayedRoom.radio}
+              windowState={displayedRoom.window}
+              table={displayedRoom.table}
               canControlRadio={canControlRadio}
               canControlAtmosphere={canControlAtmosphere}
               onClose={() => setActivePanel('none')}
@@ -507,10 +631,11 @@ export default function App() {
             />
           )}
 
-          {activePanel === 'privacy' && mp.room && (
+          {activePanel === 'privacy' && (
             <RoomSettingsModal
-              room={mp.room}
+              room={displayedRoom}
               isHost={isHost}
+              isLocalMode={mp.isLocalMode}
               onClose={() => setActivePanel('none')}
               onUpdate={mp.updateSettings}
             />

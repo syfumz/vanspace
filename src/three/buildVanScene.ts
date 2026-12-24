@@ -17,6 +17,19 @@ export interface VanSceneController {
     mediaImageEl?: HTMLImageElement | null;
   }) => void;
   updateFrame: (dt: number, elapsed: number) => void;
+  getTvScreenProjection: (
+    camera: THREE.Camera,
+    viewportWidth: number,
+    viewportHeight: number,
+  ) => {
+    visible: boolean;
+    corners: [
+      { x: number; y: number },
+      { x: number; y: number },
+      { x: number; y: number },
+      { x: number; y: number },
+    ];
+  };
   dispose: () => void;
 }
 
@@ -1109,12 +1122,73 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
         360,
         curTv.mode,
         curTv.title || 'Rainy Overlook',
-        curTv.mode === 'youtube' ? 'Open TV panel to view live YouTube video' : 'Click TV to watch, share screen, or present',
+        curTv.mode === 'youtube' ? 'Playing YouTube on screen' : 'Click TV to watch, share screen, or present',
         curTv.isPlaying,
         elapsed,
       );
       tvCanvasTex.needsUpdate = true;
     }
+  }
+
+  // Zero-GC scratch vectors for exact 3D TV screen corner projection
+  const TV_W = 1.18;
+  const TV_H = 0.66;
+  const _tvWorldNormal = new THREE.Vector3();
+  const _tvCenter = new THREE.Vector3();
+  const _tvToCam = new THREE.Vector3();
+  const _tvCornersLocal = [
+    new THREE.Vector3(-TV_W / 2, TV_H / 2, 0.004),
+    new THREE.Vector3(TV_W / 2, TV_H / 2, 0.004),
+    new THREE.Vector3(TV_W / 2, -TV_H / 2, 0.004),
+    new THREE.Vector3(-TV_W / 2, -TV_H / 2, 0.004),
+  ];
+  const _tvProj = new THREE.Vector3();
+  const _tvNormalMatrix = new THREE.Matrix3();
+  const _tvOutCorners: [
+    { x: number; y: number },
+    { x: number; y: number },
+    { x: number; y: number },
+    { x: number; y: number },
+  ] = [
+    { x: 0, y: 0 },
+    { x: 0, y: 0 },
+    { x: 0, y: 0 },
+    { x: 0, y: 0 },
+  ];
+
+  function getTvScreenProjection(
+    camera: THREE.Camera,
+    viewportWidth: number,
+    viewportHeight: number,
+  ) {
+    tvScreenMesh.updateWorldMatrix(true, false);
+    _tvNormalMatrix.getNormalMatrix(tvScreenMesh.matrixWorld);
+    _tvWorldNormal.set(0, 0, 1).applyMatrix3(_tvNormalMatrix).normalize();
+    _tvCenter.set(0, 0, 0).applyMatrix4(tvScreenMesh.matrixWorld);
+    _tvToCam.copy(camera.position).sub(_tvCenter).normalize();
+
+    if (_tvWorldNormal.dot(_tvToCam) < 0.06) {
+      return { visible: false, corners: _tvOutCorners };
+    }
+
+    let anyInView = false;
+    for (let i = 0; i < 4; i++) {
+      _tvProj.copy(_tvCornersLocal[i]).applyMatrix4(tvScreenMesh.matrixWorld);
+      // Verify corner sits in front of the camera plane
+      _tvProj.project(camera);
+      if (!Number.isFinite(_tvProj.x) || !Number.isFinite(_tvProj.y) || !Number.isFinite(_tvProj.z) || _tvProj.z < -1 || _tvProj.z > 1) {
+        return { visible: false, corners: _tvOutCorners };
+      }
+      const sx = ((_tvProj.x + 1) * 0.5) * viewportWidth;
+      const sy = ((1 - _tvProj.y) * 0.5) * viewportHeight;
+      _tvOutCorners[i].x = sx;
+      _tvOutCorners[i].y = sy;
+      if (sx >= -120 && sx <= viewportWidth + 120 && sy >= -120 && sy <= viewportHeight + 120) {
+        anyInView = true;
+      }
+    }
+
+    return { visible: anyInView, corners: _tvOutCorners };
   }
 
   function dispose() {
@@ -1137,6 +1211,7 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     contactShadowTex: tex.contactShadow,
     updateState,
     updateFrame,
+    getTvScreenProjection,
     dispose,
   };
 }

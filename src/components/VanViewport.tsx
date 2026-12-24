@@ -11,6 +11,10 @@ import type {
 } from '../shared/types';
 import { buildVanScene, type VanSceneController } from '../three/buildVanScene';
 import { buildCharacter, type CharacterRig } from '../three/buildCharacter';
+import { computeQuadMatrix3d } from '../shared/homography';
+
+export const TV_OVERLAY_WIDTH = 640;
+export const TV_OVERLAY_HEIGHT = 360;
 
 export interface VanViewportProps {
   room: RoomState | null;
@@ -23,6 +27,7 @@ export interface VanViewportProps {
   showPlayerLabels: boolean;
   screenVideoEl: HTMLVideoElement | null;
   mediaImageEl: HTMLImageElement | null;
+  tvOverlayRef?: React.RefObject<HTMLDivElement | null>;
   onInteract: (target: InteractiveTarget, uv?: { x: number; y: number }) => void;
   onWipeWindow: (uv: { x: number; y: number }) => void;
 }
@@ -190,8 +195,16 @@ export function VanViewport(props: VanViewportProps) {
       updatePointer(e.clientX, e.clientY);
       raycaster.setFromCamera(pointer, camera);
       const hits = raycaster.intersectObjects(vanCtrl.interactables, false);
-      if (hits.length > 0 && hits[0].object.userData.interactive === 'window' && e.buttons === 1) {
+      if (hits.length > 0 && hits[0].object.userData.interactive === 'window' && (e.pointerType === 'touch' || e.buttons === 1)) {
         isDraggingWindow = true;
+        controls.enabled = false;
+      }
+    };
+
+    const endWindowDrag = () => {
+      if (isDraggingWindow) {
+        isDraggingWindow = false;
+        controls.enabled = !propsRef.current.isTitleMode;
       }
     };
 
@@ -201,7 +214,7 @@ export function VanViewport(props: VanViewportProps) {
         setHoveredLabel(null);
         return;
       }
-      if (isDraggingWindow && e.buttons === 1 && now - lastWipeAt > 90) {
+      if (isDraggingWindow && (e.pointerType === 'touch' || e.buttons === 1) && now - lastWipeAt > 75) {
         lastWipeAt = now;
         updatePointer(e.clientX, e.clientY);
         raycaster.setFromCamera(pointer, camera);
@@ -212,6 +225,7 @@ export function VanViewport(props: VanViewportProps) {
         }
         return;
       }
+      if (e.pointerType === 'touch') return;
       if (now - lastHoverAt < 90) return;
       lastHoverAt = now;
 
@@ -231,10 +245,10 @@ export function VanViewport(props: VanViewportProps) {
     };
 
     const onPointerUp = (e: PointerEvent) => {
-      isDraggingWindow = false;
+      endWindowDrag();
       if (propsRef.current.isTitleMode) return;
       const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
-      if (dist > 8) return; // was an orbit drag
+      if (dist > 10) return; // was an orbit drag
 
       updatePointer(e.clientX, e.clientY);
       raycaster.setFromCamera(pointer, camera);
@@ -249,6 +263,8 @@ export function VanViewport(props: VanViewportProps) {
     canvas.addEventListener('pointerdown', onPointerDown);
     canvas.addEventListener('pointermove', onPointerMove);
     canvas.addEventListener('pointerup', onPointerUp);
+    canvas.addEventListener('pointercancel', endWindowDrag);
+    canvas.addEventListener('pointerleave', endWindowDrag);
 
     // ResizeObserver for crisp full-bleed responsive rendering
     const resize = () => {
@@ -303,11 +319,11 @@ export function VanViewport(props: VanViewportProps) {
       }
 
       controls.rotateSpeed = 0.55 * p.cameraSensitivity;
-      controls.enabled = !p.isTitleMode;
+      controls.enabled = !p.isTitleMode && !isDraggingWindow;
 
       // Sync room scene state
       if (p.room) {
-        const sig = `${p.room.timeOfDay}|${p.room.lamp.isOn}|${p.room.lamp.intensity}|${p.room.lamp.warmth}|${p.room.radio.isPlaying}|${p.room.radio.stationIndex}|${p.room.window.fogLevel}|${p.room.window.rainIntensity}|${p.room.window.curtainOpen}|${p.room.window.wipeSeed}|${p.room.table.lanternOn}|${p.room.table.mugSteam}|${p.room.tv.mode}|${p.room.tv.videoId}|${p.room.tv.isPlaying}|${p.room.tv.activeMediaId}|${p.screenVideoEl?.readyState ?? 0}|${p.mediaImageEl?.src ?? ''}`;
+        const sig = `${p.room.timeOfDay}|${p.room.lamp.isOn}|${p.room.lamp.intensity}|${p.room.lamp.warmth}|${p.room.radio.isPlaying}|${p.room.radio.stationIndex}|${p.room.window.fogLevel}|${p.room.window.rainIntensity}|${p.room.window.curtainOpen}|${p.room.window.wipeSeed}|${p.room.window.clearedPatches.length}|${p.room.table.lanternOn}|${p.room.table.mugSteam}|${p.room.tv.mode}|${p.room.tv.videoId}|${p.room.tv.isPlaying}|${p.room.tv.volume}|${p.room.tv.activeMediaId}|${p.room.tv.activeMediaPage}|${p.screenVideoEl?.readyState ?? 0}|${p.mediaImageEl?.src ?? ''}`;
         if (sig !== lastSceneStateSig) {
           lastSceneStateSig = sig;
           vanCtrl.updateState({
@@ -417,6 +433,29 @@ export function VanViewport(props: VanViewportProps) {
       vanCtrl.updateFrame(dt, elapsed);
       renderer.render(vanCtrl.scene, camera);
 
+      // Direct DOM projection for live YouTube iframe mapped onto the 3D TV bezel (zero React re-render jitter)
+      const overlayEl = p.tvOverlayRef?.current;
+      if (overlayEl) {
+        const vw = mount?.clientWidth || window.innerWidth;
+        const vh = mount?.clientHeight || window.innerHeight;
+        const showYoutubeOnTv = !p.isTitleMode && p.room?.tv.mode === 'youtube' && Boolean(p.room?.tv.videoId);
+        if (showYoutubeOnTv) {
+          const proj = vanCtrl.getTvScreenProjection(camera, vw, vh);
+          const matrix = proj.visible ? computeQuadMatrix3d(TV_OVERLAY_WIDTH, TV_OVERLAY_HEIGHT, proj.corners) : null;
+          if (matrix) {
+            overlayEl.style.visibility = 'visible';
+            overlayEl.style.opacity = '1';
+            overlayEl.style.transform = matrix;
+          } else {
+            overlayEl.style.visibility = 'hidden';
+            overlayEl.style.opacity = '0';
+          }
+        } else {
+          overlayEl.style.visibility = 'hidden';
+          overlayEl.style.opacity = '0';
+        }
+      }
+
       // Throttle React world-to-screen label projection to ~12 Hz
       if (!p.isTitleMode && p.showPlayerLabels && now - lastLabelSync > 85) {
         lastLabelSync = now;
@@ -466,6 +505,8 @@ export function VanViewport(props: VanViewportProps) {
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointercancel', endWindowDrag);
+      canvas.removeEventListener('pointerleave', endWindowDrag);
       canvas.removeEventListener('webglcontextlost', onContextLost);
       controls.dispose();
       for (const entry of charRigs.values()) {

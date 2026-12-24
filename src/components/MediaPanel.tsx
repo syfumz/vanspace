@@ -1,77 +1,77 @@
 import { useEffect, useRef, useState } from 'react';
-import { MonitorUp, Pause, Play, Trash2, Upload, Volume2, X, Youtube, FileText, Square } from 'lucide-react';
+import {
+  AlertCircle,
+  ExternalLink,
+  Eye,
+  FileText,
+  MonitorUp,
+  Pause,
+  Play,
+  RotateCcw,
+  Square,
+  Trash2,
+  Tv,
+  Upload,
+  Volume2,
+  VolumeX,
+  X,
+  Youtube,
+} from 'lucide-react';
 import type { SharedMediaItem, TVState } from '../shared/types';
 import { extractYouTubeVideoId, formatPlaybackTime, isAllowedMediaMime, MAX_UPLOAD_BYTES } from '../shared/validation';
-
-interface YTPlayer {
-  destroy: () => void;
-  playVideo: () => void;
-  pauseVideo: () => void;
-  seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
-  setVolume: (vol: number) => void;
-  getCurrentTime: () => number;
-  loadVideoById: (id: string, startSeconds?: number) => void;
-}
-
-declare global {
-  interface Window {
-    YT?: {
-      Player: new (
-        el: HTMLElement | string,
-        opts: {
-          videoId: string;
-          playerVars?: Record<string, string | number>;
-          events?: {
-            onReady?: (e: { target: YTPlayer }) => void;
-            onStateChange?: (e: { data: number; target: YTPlayer }) => void;
-            onError?: () => void;
-          };
-        },
-      ) => YTPlayer;
-    };
-    onYouTubeIframeAPIReady?: () => void;
-  }
-}
+import type { YTPlayerHandle } from './TvYouTubePlayer';
 
 interface MediaPanelProps {
   roomCode: string;
   uploaderId: string;
   uploaderName: string;
+  isLocalMode: boolean;
   tv: TVState;
   media: SharedMediaItem[];
   canControlTv: boolean;
   canShareScreen: boolean;
-  videoMasterVolume: number;
   isSharingScreen: boolean;
   activeScreenStream: MediaStream | null;
+  ytError: string | null;
+  ytPlayerHandle: YTPlayerHandle | null;
+  onFocusTvCamera: () => void;
   onClose: () => void;
   onUpdateTv: (patch: Partial<TVState>) => void;
+  onSeekTv: (seconds: number) => void;
   onStartScreenShare: () => void;
   onStopScreenShare: () => void;
+  onAddLocalMedia: (item: SharedMediaItem) => void;
+  onRemoveLocalMedia: (mediaId: string) => void;
   onMediaImageLoaded: (img: HTMLImageElement | null) => void;
   onError: (msg: string) => void;
 }
 
 const PRESET_VIDEOS = [
-  { label: 'Lofi Girl Rain', url: 'https://www.youtube.com/watch?v=jfKfPfyJRdk' },
   { label: 'Cozy Jazz Cafe', url: 'https://www.youtube.com/watch?v=lTRiuFIWV54' },
+  { label: 'Chillhop Rain Beats', url: 'https://www.youtube.com/watch?v=5yx6BWlEVcY' },
 ];
 
 export function MediaPanel({
   roomCode,
   uploaderId,
   uploaderName,
+  isLocalMode,
   tv,
   media,
   canControlTv,
   canShareScreen,
-  videoMasterVolume,
   isSharingScreen,
   activeScreenStream,
+  ytError,
+  ytPlayerHandle,
+  onFocusTvCamera,
   onClose,
   onUpdateTv,
+  onSeekTv,
   onStartScreenShare,
   onStopScreenShare,
+  onAddLocalMedia,
+  onRemoveLocalMedia,
   onMediaImageLoaded,
   onError,
 }: MediaPanelProps) {
@@ -79,24 +79,26 @@ export function MediaPanel({
     tv.mode === 'screen' ? 'screen' : tv.mode === 'media' ? 'files' : 'youtube',
   );
   const [urlInput, setUrlInput] = useState(tv.youtubeUrl || '');
-  const [titleInput, setTitleInput] = useState(tv.title || '');
+  const [titleInput, setTitleInput] = useState(tv.mode === 'youtube' ? tv.title || '' : '');
   const [uploading, setUploading] = useState(false);
-  const [ytError, setYtError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [prevVol, setPrevVol] = useState(tv.volume > 0 ? tv.volume : 0.7);
+  const [thumbFailed, setThumbFailed] = useState(false);
 
-  const ytContainerRef = useRef<HTMLDivElement>(null);
-  const ytPlayerRef = useRef<YTPlayer | null>(null);
   const screenVideoRef = useRef<HTMLVideoElement>(null);
-
   const activeMedia = media.find((m) => m.id === tv.activeMediaId) ?? null;
 
-  // Bind WebRTC screen share stream to preview element
+  useEffect(() => {
+    setThumbFailed(false);
+  }, [tv.videoId]);
+
   useEffect(() => {
     if (screenVideoRef.current) {
       screenVideoRef.current.srcObject = activeScreenStream;
     }
   }, [activeScreenStream, tab]);
 
-  // Load image into an offscreen HTMLImageElement for the 3D TV canvas texture
+  // Keep local image preview synced to 3D TV
   useEffect(() => {
     if (tv.mode === 'media' && activeMedia && activeMedia.mimeType.startsWith('image/')) {
       const img = new Image();
@@ -104,98 +106,19 @@ export function MediaPanel({
       img.onload = () => onMediaImageLoaded(img);
       img.onerror = () => onMediaImageLoaded(null);
       img.src = activeMedia.url;
-    } else {
+    } else if (tv.mode !== 'media') {
       onMediaImageLoaded(null);
     }
   }, [activeMedia, onMediaImageLoaded, tv.mode]);
-
-  // YouTube IFrame API loader & synced player
-  useEffect(() => {
-    if (tab !== 'youtube' || tv.mode !== 'youtube' || !tv.videoId || !ytContainerRef.current) return;
-
-    let cancelled = false;
-    setYtError(null);
-
-    const mountPlayer = () => {
-      if (cancelled || !ytContainerRef.current || !window.YT?.Player) return;
-      if (ytPlayerRef.current) {
-        try {
-          ytPlayerRef.current.destroy();
-        } catch { /* ignore */ }
-        ytPlayerRef.current = null;
-      }
-
-      const elapsed = tv.isPlaying ? Math.max(0, (Date.now() - tv.updatedAt) / 1000) : 0;
-      const startSec = Math.floor(tv.currentTime + elapsed);
-
-      ytPlayerRef.current = new window.YT.Player(ytContainerRef.current, {
-        videoId: tv.videoId!,
-        playerVars: {
-          autoplay: tv.isPlaying ? 1 : 0,
-          start: startSec,
-          rel: 0,
-          modestbranding: 1,
-          controls: 1,
-        },
-        events: {
-          onReady: (e) => {
-            e.target.setVolume(Math.round(tv.volume * videoMasterVolume * 100));
-            if (tv.isPlaying) e.target.playVideo();
-            else e.target.pauseVideo();
-          },
-          onError: () => {
-            setYtError('This YouTube video could not be embedded. Try another video link.');
-          },
-        },
-      });
-    };
-
-    if (window.YT?.Player) {
-      mountPlayer();
-    } else {
-      const existing = document.querySelector('script[src="https://www.youtube.com/iframe_api"]');
-      if (!existing) {
-        const s = document.createElement('script');
-        s.src = 'https://www.youtube.com/iframe_api';
-        document.body.appendChild(s);
-      }
-      const prevCb = window.onYouTubeIframeAPIReady;
-      window.onYouTubeIframeAPIReady = () => {
-        prevCb?.();
-        mountPlayer();
-      };
-    }
-
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, tv.mode, tv.videoId]);
-
-  // Sync play/pause & volume updates to active YouTube player
-  useEffect(() => {
-    const p = ytPlayerRef.current;
-    if (!p) return;
-    try {
-      p.setVolume(Math.round(tv.volume * videoMasterVolume * 100));
-      if (tv.isPlaying) p.playVideo();
-      else p.pauseVideo();
-    } catch { /* player not ready yet */ }
-  }, [tv.isPlaying, tv.volume, videoMasterVolume]);
-
-  useEffect(() => {
-    return () => {
-      try { ytPlayerRef.current?.destroy(); } catch { /* ignore */ }
-    };
-  }, []);
 
   const handleLoadYouTube = (e: React.FormEvent) => {
     e.preventDefault();
     const id = extractYouTubeVideoId(urlInput);
     if (!id) {
-      setYtError('Please enter a valid YouTube link (youtube.com or youtu.be).');
+      setLocalError('Masukkan tautan YouTube yang valid (youtube.com, youtu.be, shorts, embed, atau ID 11 karakter).');
       return;
     }
-    setYtError(null);
+    setLocalError(null);
     onUpdateTv({
       mode: 'youtube',
       youtubeUrl: urlInput.trim(),
@@ -204,6 +127,47 @@ export function MediaPanel({
       isPlaying: true,
       currentTime: 0,
     });
+    onFocusTvCamera();
+  };
+
+  const handleTogglePlay = () => {
+    if (!tv.videoId) return;
+    let current = tv.currentTime;
+    try {
+      const live = ytPlayerHandle?.getCurrentTime?.();
+      if (typeof live === 'number' && Number.isFinite(live)) current = live;
+    } catch {
+      // ignore
+    }
+    onUpdateTv({ isPlaying: !tv.isPlaying, currentTime: current });
+  };
+
+  const handleRestart = () => {
+    if (!tv.videoId) return;
+    onSeekTv(0);
+    onUpdateTv({ currentTime: 0, isPlaying: true });
+  };
+
+  const handleClearTv = () => {
+    setLocalError(null);
+    onUpdateTv({
+      mode: 'idle',
+      videoId: null,
+      youtubeUrl: '',
+      title: 'Standby — Cozy Rain Channel',
+      isPlaying: false,
+      currentTime: 0,
+      activeMediaId: null,
+    });
+  };
+
+  const handleToggleMute = () => {
+    if (tv.volume > 0) {
+      setPrevVol(tv.volume);
+      onUpdateTv({ volume: 0 });
+    } else {
+      onUpdateTv({ volume: prevVol || 0.7 });
+    }
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -228,6 +192,28 @@ export function MediaPanel({
         reader.readAsDataURL(file);
       });
 
+      if (isLocalMode) {
+        if (!file.type.startsWith('image/')) {
+          onError('In Solo (Offline) mode, image files can be displayed on the TV. PDF uploads require the live backend server.');
+          return;
+        }
+        const item: SharedMediaItem = {
+          id: `local_${Date.now()}`,
+          roomCode,
+          fileName: file.name,
+          mimeType: file.type,
+          size: file.size,
+          url: dataBase64,
+          uploaderId,
+          uploaderName,
+          createdAt: Date.now(),
+        };
+        onAddLocalMedia(item);
+        onUpdateTv({ mode: 'media', activeMediaId: item.id, title: item.fileName, activeMediaPage: 1 });
+        onFocusTvCamera();
+        return;
+      }
+
       const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/media`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -245,6 +231,7 @@ export function MediaPanel({
         return;
       }
       onUpdateTv({ mode: 'media', activeMediaId: data.item.id, title: data.item.fileName, activeMediaPage: 1 });
+      onFocusTvCamera();
     } catch {
       onError('Could not upload file. Check your connection and try again.');
     } finally {
@@ -252,9 +239,13 @@ export function MediaPanel({
     }
   };
 
-  const handleDeleteMedia = async (mediaId: string) => {
+  const handleDeleteMedia = async (item: SharedMediaItem) => {
+    if (isLocalMode || item.id.startsWith('local_')) {
+      onRemoveLocalMedia(item.id);
+      return;
+    }
     try {
-      await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/media/${encodeURIComponent(mediaId)}`, {
+      await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/media/${encodeURIComponent(item.id)}`, {
         method: 'DELETE',
       });
     } catch {
@@ -262,79 +253,152 @@ export function MediaPanel({
     }
   };
 
+  const shownError = localError || ytError;
+
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center p-4 pointer-events-none"
+      className="fixed inset-y-0 right-0 z-40 w-full max-w-[380px] flex flex-col bg-[#191411] border-l border-[#f6f0e8]/14 text-[#f6f0e8] animate-panel-in"
       role="dialog"
       aria-label="TV, Screen Share, and Presentations"
     >
-      <div className="pointer-events-auto w-full max-w-2xl rounded-xl bg-[#191411] border border-[#f6f0e8]/14 text-[#f6f0e8] flex flex-col max-h-[88vh] overflow-hidden animate-panel-in">
-        <div className="px-5 py-3.5 border-b border-[#f6f0e8]/10 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-1 p-1 rounded-lg bg-[#120f0d]">
-            <button
-              type="button"
-              onClick={() => setTab('youtube')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
-                tab === 'youtube' ? 'bg-[#312721] text-[#f6f0e8]' : 'text-[#9c8c7c] hover:text-[#f6f0e8]'
-              }`}
-            >
-              <Youtube className="w-3.5 h-3.5" /> Watch Together
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('screen')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
-                tab === 'screen' ? 'bg-[#312721] text-[#f6f0e8]' : 'text-[#9c8c7c] hover:text-[#f6f0e8]'
-              }`}
-            >
-              <MonitorUp className="w-3.5 h-3.5" /> Screen Share
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('files')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
-                tab === 'files' ? 'bg-[#312721] text-[#f6f0e8]' : 'text-[#9c8c7c] hover:text-[#f6f0e8]'
-              }`}
-            >
-              <FileText className="w-3.5 h-3.5" /> Presentations
-            </button>
-          </div>
+      {/* Header tabs */}
+      <div className="px-4 py-3 border-b border-[#f6f0e8]/10 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1 p-1 rounded-lg bg-[#120f0d] overflow-x-auto">
           <button
             type="button"
-            onClick={onClose}
-            aria-label="Close TV panel"
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-[#b2a392] hover:text-[#f6f0e8] hover:bg-[#f6f0e8]/8 cursor-pointer"
+            onClick={() => setTab('youtube')}
+            className={`px-2.5 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+              tab === 'youtube' ? 'bg-[#312721] text-[#f6f0e8]' : 'text-[#9c8c7c] hover:text-[#f6f0e8]'
+            }`}
           >
-            <X className="w-4 h-4" />
+            <Youtube className="w-3.5 h-3.5" /> YouTube
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('screen')}
+            className={`px-2.5 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+              tab === 'screen' ? 'bg-[#312721] text-[#f6f0e8]' : 'text-[#9c8c7c] hover:text-[#f6f0e8]'
+            }`}
+          >
+            <MonitorUp className="w-3.5 h-3.5" /> Screen
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('files')}
+            className={`px-2.5 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+              tab === 'files' ? 'bg-[#312721] text-[#f6f0e8]' : 'text-[#9c8c7c] hover:text-[#f6f0e8]'
+            }`}
+          >
+            <FileText className="w-3.5 h-3.5" /> Slides
           </button>
         </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close TV panel"
+          className="w-8 h-8 rounded-lg flex items-center justify-center text-[#b2a392] hover:text-[#f6f0e8] hover:bg-[#f6f0e8]/8 cursor-pointer shrink-0"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
 
-        <div className="flex-1 overflow-y-auto van-scroll p-5 flex flex-col gap-4">
-          {tab === 'youtube' && (
-            <>
-              <div className="aspect-video w-full rounded-lg overflow-hidden bg-[#100d0b] border border-[#f6f0e8]/10 relative flex items-center justify-center">
-                {tv.mode === 'youtube' && tv.videoId ? (
-                  <div ref={ytContainerRef} className="w-full h-full" />
-                ) : (
-                  <div className="text-center p-6">
-                    <Youtube className="w-8 h-8 text-[#e8a468] mx-auto mb-2 opacity-80" />
-                    <p className="text-sm text-[#e7ddd0]">No video loaded yet</p>
-                    <p className="text-xs text-[#9c8c7c] mt-1">Paste a YouTube URL below to watch together in sync.</p>
+      <div className="flex-1 overflow-y-auto van-scroll p-4 flex flex-col gap-4">
+        {tab === 'youtube' && (
+          <>
+            {/* Live status card pointing to the 3D TV inside the van */}
+            <div className="rounded-lg bg-[#120f0d] border border-[#f6f0e8]/10 overflow-hidden">
+              {tv.mode === 'youtube' && tv.videoId ? (
+                <div className="relative aspect-video w-full bg-[#090807]">
+                  {!thumbFailed ? (
+                    <img
+                      src={`https://img.youtube.com/vi/${encodeURIComponent(tv.videoId)}/hqdefault.jpg`}
+                      alt={tv.title || 'Active YouTube video'}
+                      referrerPolicy="no-referrer"
+                      onError={() => setThumbFailed(true)}
+                      className="w-full h-full object-cover opacity-80"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center bg-[#181310] text-[#9c8c7c]">
+                      <Tv className="w-8 h-8 opacity-40" />
+                    </div>
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent flex flex-col justify-between p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#d98a4e] text-[#14100e]">
+                        {tv.isPlaying ? 'LIVE ON VAN TV' : 'PAUSED ON TV'}
+                      </span>
+                      <a
+                        href={`https://www.youtube.com/watch?v=${encodeURIComponent(tv.videoId)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[11px] text-[#f6f0e8] hover:text-[#e8a468] inline-flex items-center gap-1"
+                      >
+                        YouTube <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                    <div className="flex items-end justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#f6f0e8] truncate">{tv.title || tv.videoId}</div>
+                        <div className="text-[11px] text-[#cbbdad]">Video plays directly on the 3D TV inside the van.</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onFocusTvCamera();
+                          onClose();
+                        }}
+                        className="px-2.5 py-1.5 rounded-md bg-[#f6f0e8]/15 hover:bg-[#f6f0e8]/25 text-[11px] font-medium flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+                      >
+                        <Eye className="w-3 h-3" /> Watch TV
+                      </button>
+                    </div>
                   </div>
-                )}
+                </div>
+              ) : (
+                <div className="p-5 text-center">
+                  <Tv className="w-7 h-7 text-[#e8a468] mx-auto mb-2 opacity-80" />
+                  <p className="text-sm text-[#e7ddd0]">TV is on standby</p>
+                  <p className="text-xs text-[#9c8c7c] mt-1">
+                    Paste a YouTube URL below. The video will play right on the 3D TV screen inside the van.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {shownError && (
+              <div className="p-3 rounded-lg bg-[#2c1916] border border-[#e87058]/40 text-xs text-[#f6d6ce] flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-[#f28b75] shrink-0 mt-0.5" />
+                <div className="flex flex-col gap-1.5">
+                  <span>{shownError}</span>
+                  {tv.videoId && (
+                    <a
+                      href={`https://www.youtube.com/watch?v=${encodeURIComponent(tv.videoId)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[#e8a468] hover:underline inline-flex items-center gap-1"
+                    >
+                      Open video on YouTube <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
               </div>
+            )}
 
-              {ytError && <p className="text-xs text-[#f28b75]">{ytError}</p>}
-
-              <form onSubmit={handleLoadYouTube} className="flex flex-col sm:flex-row gap-2">
-                <input
-                  type="text"
-                  value={urlInput}
-                  disabled={!canControlTv}
-                  placeholder="Paste YouTube URL..."
-                  onChange={(e) => setUrlInput(e.target.value)}
-                  className="flex-1 min-h-[40px] px-3 rounded-lg bg-[#120f0d] border border-[#f6f0e8]/14 text-sm text-[#f6f0e8] disabled:opacity-50 focus:border-[#e8a468] focus:outline-none"
-                />
+            <form onSubmit={handleLoadYouTube} className="flex flex-col gap-2">
+              <label htmlFor="yt-url-input" className="text-xs text-[#cbbdad]">YouTube URL or Video ID</label>
+              <input
+                id="yt-url-input"
+                type="text"
+                value={urlInput}
+                disabled={!canControlTv}
+                placeholder="https://www.youtube.com/watch?v=..."
+                onChange={(e) => {
+                  setUrlInput(e.target.value);
+                  if (localError) setLocalError(null);
+                }}
+                className="w-full min-h-[40px] px-3 rounded-lg bg-[#120f0d] border border-[#f6f0e8]/14 text-sm text-[#f6f0e8] disabled:opacity-50 focus:border-[#e8a468] focus:outline-none"
+              />
+              <div className="flex gap-2">
                 <input
                   type="text"
                   value={titleInput}
@@ -342,7 +406,7 @@ export function MediaPanel({
                   placeholder="Title (optional)"
                   maxLength={60}
                   onChange={(e) => setTitleInput(e.target.value)}
-                  className="sm:w-40 min-h-[40px] px-3 rounded-lg bg-[#120f0d] border border-[#f6f0e8]/14 text-sm text-[#f6f0e8] disabled:opacity-50 focus:border-[#e8a468] focus:outline-none"
+                  className="flex-1 min-h-[40px] px-3 rounded-lg bg-[#120f0d] border border-[#f6f0e8]/14 text-sm text-[#f6f0e8] disabled:opacity-50 focus:border-[#e8a468] focus:outline-none"
                 />
                 <button
                   type="submit"
@@ -351,54 +415,79 @@ export function MediaPanel({
                 >
                   Load Video
                 </button>
-              </form>
+              </div>
+            </form>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={!canControlTv || !tv.videoId}
-                    onClick={() => {
-                      const t = ytPlayerRef.current?.getCurrentTime?.() ?? tv.currentTime;
-                      onUpdateTv({ isPlaying: !tv.isPlaying, currentTime: t });
-                    }}
-                    className="min-h-[38px] px-3 rounded-lg bg-[#231c18] hover:bg-[#312721] disabled:opacity-45 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {tv.isPlaying ? <><Pause className="w-3.5 h-3.5" /> Pause</> : <><Play className="w-3.5 h-3.5" /> Play</>}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canControlTv || !tv.videoId}
-                    onClick={() => {
-                      ytPlayerRef.current?.seekTo?.(0, true);
-                      onUpdateTv({ currentTime: 0 });
-                    }}
-                    className="min-h-[38px] px-3 rounded-lg bg-[#231c18] hover:bg-[#312721] disabled:opacity-45 text-xs font-medium cursor-pointer"
-                  >
-                    Restart
-                  </button>
-                  <span className="text-xs font-mono tabular-nums text-[#9c8c7c]">
-                    {formatPlaybackTime(tv.currentTime)}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-2 min-w-[150px]">
-                  <Volume2 className="w-4 h-4 text-[#9c8c7c]" />
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    value={tv.volume}
-                    aria-label="Room TV volume"
-                    onChange={(e) => onUpdateTv({ volume: Number(e.target.value) })}
-                    className="van-slider"
-                  />
-                </div>
+            {/* Playback & Volume Controls */}
+            <div className="flex flex-col gap-3 pt-2 border-t border-[#f6f0e8]/10">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!canControlTv || !tv.videoId}
+                  onClick={handleTogglePlay}
+                  className="min-h-[38px] px-3 rounded-lg bg-[#231c18] hover:bg-[#312721] disabled:opacity-45 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                >
+                  {tv.isPlaying ? <><Pause className="w-3.5 h-3.5" /> Pause</> : <><Play className="w-3.5 h-3.5" /> Play</>}
+                </button>
+                <button
+                  type="button"
+                  disabled={!canControlTv || !tv.videoId}
+                  onClick={handleRestart}
+                  className="min-h-[38px] px-3 rounded-lg bg-[#231c18] hover:bg-[#312721] disabled:opacity-45 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> Restart
+                </button>
+                <button
+                  type="button"
+                  disabled={!canControlTv || tv.mode === 'idle'}
+                  onClick={handleClearTv}
+                  className="min-h-[38px] px-3 rounded-lg bg-[#231c18] hover:bg-[#3b221e] disabled:opacity-45 text-xs font-medium text-[#e7ddd0] hover:text-[#f28b75] flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Square className="w-3 h-3" /> Stop
+                </button>
+                <button
+                  type="button"
+                  onClick={onFocusTvCamera}
+                  className="ml-auto min-h-[38px] px-2.5 rounded-lg bg-[#231c18] hover:bg-[#312721] text-xs font-medium flex items-center gap-1 cursor-pointer"
+                  title="Move camera in front of TV"
+                >
+                  <Tv className="w-3.5 h-3.5 text-[#e8a468]" /> Focus
+                </button>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 text-xs text-[#9c8c7c]">
-                <span>Quick pick:</span>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleToggleMute}
+                  aria-label={tv.volume === 0 ? 'Unmute TV' : 'Mute TV'}
+                  className="text-[#cbbdad] hover:text-[#f6f0e8] cursor-pointer"
+                >
+                  {tv.volume === 0 ? <VolumeX className="w-4 h-4 text-[#f28b75]" /> : <Volume2 className="w-4 h-4" />}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={tv.volume}
+                  aria-label="Room TV volume"
+                  onChange={(e) => onUpdateTv({ volume: Number(e.target.value) })}
+                  className="van-slider"
+                />
+                <span className="text-[11px] font-mono tabular-nums text-[#9c8c7c] w-9 text-right">
+                  {Math.round(tv.volume * 100)}%
+                </span>
+              </div>
+              {tv.videoId && (
+                <div className="text-[11px] text-[#9c8c7c] font-mono">
+                  Position: {formatPlaybackTime(tv.currentTime)}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs text-[#9c8c7c]">Quick pick:</span>
+              <div className="flex flex-wrap gap-2">
                 {PRESET_VIDEOS.map((pv) => (
                   <button
                     key={pv.url}
@@ -407,139 +496,166 @@ export function MediaPanel({
                     onClick={() => {
                       setUrlInput(pv.url);
                       setTitleInput(pv.label);
+                      setLocalError(null);
                       const id = extractYouTubeVideoId(pv.url);
-                      if (id) onUpdateTv({ mode: 'youtube', youtubeUrl: pv.url, videoId: id, title: pv.label, isPlaying: true, currentTime: 0 });
+                      if (id) {
+                        onUpdateTv({
+                          mode: 'youtube',
+                          youtubeUrl: pv.url,
+                          videoId: id,
+                          title: pv.label,
+                          isPlaying: true,
+                          currentTime: 0,
+                        });
+                        onFocusTvCamera();
+                      }
                     }}
-                    className="px-2.5 py-1 rounded-md bg-[#231c18] hover:bg-[#312721] text-[#e7ddd0] disabled:opacity-40 cursor-pointer"
+                    className="px-3 py-1.5 rounded-md bg-[#231c18] hover:bg-[#312721] text-xs text-[#e7ddd0] disabled:opacity-40 cursor-pointer"
                   >
                     {pv.label}
                   </button>
                 ))}
               </div>
-              {!canControlTv && <p className="text-xs text-[#9c8c7c]">Host has restricted TV control to host only.</p>}
-            </>
-          )}
-
-          {tab === 'screen' && (
-            <div className="flex flex-col gap-4">
-              <div className="aspect-video w-full rounded-lg overflow-hidden bg-[#100d0b] border border-[#f6f0e8]/10 flex items-center justify-center">
-                {activeScreenStream ? (
-                  <video ref={screenVideoRef} autoPlay playsInline muted={isSharingScreen} className="w-full h-full object-contain" />
-                ) : (
-                  <div className="text-center p-6">
-                    <MonitorUp className="w-8 h-8 text-[#e8a468] mx-auto mb-2 opacity-80" />
-                    <p className="text-sm text-[#e7ddd0]">No active screen share</p>
-                    <p className="text-xs text-[#9c8c7c] mt-1">Share your screen, window, or browser tab onto the virtual 3D TV.</p>
-                  </div>
-                )}
-              </div>
-
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-xs text-[#9c8c7c]">
-                  Streamed peer-to-peer with WebRTC directly to everyone inside the room.
-                </p>
-                {isSharingScreen ? (
-                  <button
-                    type="button"
-                    onClick={onStopScreenShare}
-                    className="min-h-[40px] px-4 rounded-lg bg-[#a84232] hover:bg-[#c04c3a] text-[#f6f0e8] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                  >
-                    <Square className="w-3.5 h-3.5 fill-current" /> Stop Sharing
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={!canShareScreen}
-                    onClick={onStartScreenShare}
-                    className="min-h-[40px] px-4 rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] disabled:opacity-45 text-[#14100e] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                  >
-                    <MonitorUp className="w-3.5 h-3.5" /> Share Screen
-                  </button>
-                )}
-              </div>
             </div>
-          )}
 
-          {tab === 'files' && (
-            <div className="flex flex-col gap-4">
-              {activeMedia && tv.mode === 'media' && (
-                <div className="rounded-lg overflow-hidden bg-[#100d0b] border border-[#f6f0e8]/10">
-                  {activeMedia.mimeType.startsWith('image/') ? (
-                    <img
-                      src={activeMedia.url}
-                      alt={activeMedia.fileName}
-                      referrerPolicy="no-referrer"
-                      className="w-full max-h-[280px] object-contain mx-auto"
-                    />
-                  ) : (
-                    <iframe
-                      title={activeMedia.fileName}
-                      src={activeMedia.url}
-                      className="w-full h-[280px] bg-white"
-                    />
-                  )}
+            {isLocalMode && (
+              <p className="text-[11px] text-[#9c8c7c] leading-relaxed border-t border-[#f6f0e8]/10 pt-3">
+                Solo (Offline) mode: YouTube plays directly on your 3D van TV. Multi-user playback sync requires the live WebSocket backend.
+              </p>
+            )}
+            {!canControlTv && <p className="text-xs text-[#9c8c7c]">Host has restricted TV control to host only.</p>}
+          </>
+        )}
+
+        {tab === 'screen' && (
+          <div className="flex flex-col gap-4">
+            <div className="aspect-video w-full rounded-lg overflow-hidden bg-[#100d0b] border border-[#f6f0e8]/10 flex items-center justify-center">
+              {activeScreenStream ? (
+                <video ref={screenVideoRef} autoPlay playsInline muted={isSharingScreen} className="w-full h-full object-contain" />
+              ) : (
+                <div className="text-center p-5">
+                  <MonitorUp className="w-7 h-7 text-[#e8a468] mx-auto mb-2 opacity-80" />
+                  <p className="text-sm text-[#e7ddd0]">No active screen share</p>
+                  <p className="text-xs text-[#9c8c7c] mt-1">Share your screen, window, or browser tab onto the virtual 3D TV.</p>
                 </div>
               )}
+            </div>
 
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-xs text-[#9c8c7c]">Upload PNG, JPEG, WebP, or PDF (max 10 MB)</span>
-                <label className="min-h-[38px] px-3.5 rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] text-[#14100e] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
-                  <Upload className="w-3.5 h-3.5" />
-                  {uploading ? 'Uploading...' : 'Upload File'}
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp,application/pdf"
-                    disabled={uploading}
-                    onChange={(e) => void handleFileUpload(e)}
-                    className="hidden"
+            <div className="flex items-center justify-between gap-3">
+              <p className="text-xs text-[#9c8c7c]">
+                {isLocalMode
+                  ? 'Displays on your local 3D TV. Sharing with remote friends requires the live signaling server.'
+                  : 'Streamed peer-to-peer with WebRTC directly to everyone inside the room.'}
+              </p>
+              {isSharingScreen ? (
+                <button
+                  type="button"
+                  onClick={onStopScreenShare}
+                  className="min-h-[40px] px-4 rounded-lg bg-[#a84232] hover:bg-[#c04c3a] text-[#f6f0e8] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" /> Stop
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!canShareScreen}
+                  onClick={() => {
+                    onStartScreenShare();
+                    onFocusTvCamera();
+                  }}
+                  className="min-h-[40px] px-4 rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] disabled:opacity-45 text-[#14100e] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <MonitorUp className="w-3.5 h-3.5" /> Share
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {tab === 'files' && (
+          <div className="flex flex-col gap-4">
+            {activeMedia && tv.mode === 'media' && (
+              <div className="rounded-lg overflow-hidden bg-[#100d0b] border border-[#f6f0e8]/10">
+                {activeMedia.mimeType.startsWith('image/') ? (
+                  <img
+                    src={activeMedia.url}
+                    alt={activeMedia.fileName}
+                    referrerPolicy="no-referrer"
+                    className="w-full max-h-[220px] object-contain mx-auto"
                   />
-                </label>
-              </div>
-
-              <div className="flex flex-col gap-2">
-                {media.length === 0 && (
-                  <p className="text-xs text-[#9c8c7c] py-4 text-center">No presentations uploaded in this room yet.</p>
+                ) : (
+                  <iframe
+                    title={activeMedia.fileName}
+                    src={activeMedia.url}
+                    className="w-full h-[220px] bg-white"
+                  />
                 )}
-                {media.map((item) => {
-                  const isActive = tv.mode === 'media' && tv.activeMediaId === item.id;
-                  return (
-                    <div
-                      key={item.id}
-                      className={`p-3 rounded-lg border flex items-center justify-between gap-3 ${
-                        isActive ? 'bg-[#2b221c] border-[#d98a4e]/50' : 'bg-[#231c18] border-[#f6f0e8]/8'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="text-sm text-[#f6f0e8] truncate">{item.fileName}</div>
-                        <div className="text-[11px] text-[#9c8c7c]">
-                          {item.uploaderName} · {(item.size / 1024).toFixed(0)} KB
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          disabled={!canControlTv}
-                          onClick={() => onUpdateTv({ mode: 'media', activeMediaId: item.id, title: item.fileName })}
-                          className="min-h-[34px] px-3 rounded-md bg-[#312721] hover:bg-[#3f322a] text-xs font-medium cursor-pointer disabled:opacity-40"
-                        >
-                          {isActive ? 'Showing' : 'Present'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteMedia(item.id)}
-                          aria-label={`Delete ${item.fileName}`}
-                          className="w-8 h-8 rounded-md text-[#b2a392] hover:text-[#f28b75] hover:bg-[#f6f0e8]/8 flex items-center justify-center cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[#9c8c7c]">
+                {isLocalMode ? 'PNG, JPEG, WebP (local TV preview)' : 'PNG, JPEG, WebP, or PDF (max 10 MB)'}
+              </span>
+              <label className="min-h-[38px] px-3 rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] text-[#14100e] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
+                <Upload className="w-3.5 h-3.5" />
+                {uploading ? 'Uploading...' : 'Upload'}
+                <input
+                  type="file"
+                  accept={isLocalMode ? 'image/png,image/jpeg,image/webp' : 'image/png,image/jpeg,image/webp,application/pdf'}
+                  disabled={uploading}
+                  onChange={(e) => void handleFileUpload(e)}
+                  className="hidden"
+                />
+              </label>
+            </div>
+
+            <div className="flex flex-col gap-2">
+              {media.length === 0 && (
+                <p className="text-xs text-[#9c8c7c] py-4 text-center">No presentations loaded in this room yet.</p>
+              )}
+              {media.map((item) => {
+                const isActive = tv.mode === 'media' && tv.activeMediaId === item.id;
+                return (
+                  <div
+                    key={item.id}
+                    className={`p-3 rounded-lg border flex items-center justify-between gap-3 ${
+                      isActive ? 'bg-[#2b221c] border-[#d98a4e]/50' : 'bg-[#231c18] border-[#f6f0e8]/8'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm text-[#f6f0e8] truncate">{item.fileName}</div>
+                      <div className="text-[11px] text-[#9c8c7c]">
+                        {item.uploaderName} · {(item.size / 1024).toFixed(0)} KB
                       </div>
                     </div>
-                  );
-                })}
-              </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={!canControlTv}
+                        onClick={() => {
+                          onUpdateTv({ mode: 'media', activeMediaId: item.id, title: item.fileName });
+                          onFocusTvCamera();
+                        }}
+                        className="min-h-[34px] px-2.5 rounded-md bg-[#312721] hover:bg-[#3f322a] text-xs font-medium cursor-pointer disabled:opacity-40"
+                      >
+                        {isActive ? 'Showing' : 'Show'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteMedia(item)}
+                        aria-label={`Delete ${item.fileName}`}
+                        className="w-8 h-8 rounded-md text-[#b2a392] hover:text-[#f28b75] hover:bg-[#f6f0e8]/8 flex items-center justify-center cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );

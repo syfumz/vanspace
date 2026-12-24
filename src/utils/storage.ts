@@ -66,12 +66,11 @@ export function saveLocalProfile(profile: UserProfile): void {
 export async function syncProfileFromServer(local: UserProfile): Promise<UserProfile> {
   try {
     const res = await fetch(`/api/profile/${encodeURIComponent(local.id)}`);
-    if (!res.ok) {
-      // Seed server with local profile
-      await saveProfileToServer(local);
+    const ct = res.headers.get('content-type') || '';
+    if (!res.ok || !ct.includes('application/json')) {
       return local;
     }
-    const data = (await res.json()) as { profile?: UserProfile };
+    const data = (await res.json()) as { profile?: UserProfile | null };
     if (data.profile && data.profile.updatedAt > local.updatedAt) {
       saveLocalProfile(data.profile);
       return data.profile;

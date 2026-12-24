@@ -31,6 +31,9 @@ export function SettingsModal({ prefs, onChange, onClose }: SettingsModalProps) 
       role="dialog"
       aria-modal="true"
       aria-label="Settings"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div className="w-full max-w-md rounded-xl bg-[#1b1613] border border-[#f6f0e8]/14 p-6 text-[#f6f0e8] animate-panel-in max-h-[90vh] overflow-y-auto van-scroll">
         <div className="flex items-start justify-between gap-4 mb-5">

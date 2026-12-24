@@ -18,6 +18,9 @@ function ModalShell({ title, subtitle, onClose, children }: BaseModalProps) {
       role="dialog"
       aria-modal="true"
       aria-label={title}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div className="w-full max-w-md rounded-xl bg-[#1b1613] border border-[#f6f0e8]/14 p-6 text-[#f6f0e8] animate-panel-in max-h-[90vh] overflow-y-auto van-scroll">
         <div className="flex items-start justify-between gap-4 mb-5">
@@ -47,13 +50,14 @@ export function CreateRoomModal({
 }: {
   hostId: string;
   onClose: () => void;
-  onRoomCreated: (roomCode: string) => void;
+  onRoomCreated: (roomCode: string, localOpts?: { name?: string; timeOfDay?: TimeOfDay; forceLocal?: boolean }) => void;
 }) {
   const [name, setName] = useState('Late Night Van');
   const [description, setDescription] = useState('Rain, lo-fi radio, and good company.');
   const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>('night');
   const [roomType, setRoomType] = useState<'private' | 'public'>('private');
   const [submitting, setSubmitting] = useState(false);
+  const [backendMissing, setBackendMissing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -64,12 +68,19 @@ export function CreateRoomModal({
     }
     setSubmitting(true);
     setError(null);
+    setBackendMissing(false);
     try {
       const res = await fetch('/api/rooms', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: name.trim(), description: description.trim(), type: roomType, hostId, timeOfDay }),
       });
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setBackendMissing(true);
+        setError('Server multiplayer belum aktif di deployment ini (static hosting). Kamu tetap bisa masuk sebagai sesi Solo lokal.');
+        return;
+      }
       const data = (await res.json()) as { room?: RoomState; error?: string };
       if (!res.ok || !data.room) {
         setError(data.error || 'Could not create room.');
@@ -77,7 +88,8 @@ export function CreateRoomModal({
       }
       onRoomCreated(data.room.code);
     } catch {
-      setError('Network error while creating room. Please try again.');
+      setBackendMissing(true);
+      setError('Server multiplayer tidak dapat dijangkau. Kamu tetap bisa membuka van dalam mode Solo lokal.');
     } finally {
       setSubmitting(false);
     }
@@ -155,6 +167,15 @@ export function CreateRoomModal({
         >
           {submitting ? 'Creating room...' : 'Create & Enter Van'}
         </button>
+        {backendMissing && (
+          <button
+            type="button"
+            onClick={() => onRoomCreated('SOLO01', { name: name.trim() || 'Solo Van', timeOfDay, forceLocal: true })}
+            className="min-h-[42px] w-full rounded-lg bg-[#231c18] hover:bg-[#312721] border border-[#f6f0e8]/14 text-[#f6f0e8] text-xs font-semibold cursor-pointer transition-colors"
+          >
+            Enter Solo Local Van (Offline)
+          </button>
+        )}
       </form>
     </ModalShell>
   );
@@ -182,6 +203,11 @@ export function JoinRoomModal({
     setError(null);
     try {
       const res = await fetch(`/api/rooms/${encodeURIComponent(normalized)}`);
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setError('Fitur Join multiplayer belum tersedia di deployment static (Vercel) karena tidak ada server WebSocket.');
+        return;
+      }
       const data = (await res.json()) as { error?: string; isFull?: boolean; room?: RoomState };
       if (!res.ok) {
         setError(data.error || 'Room code not found.');
@@ -197,7 +223,7 @@ export function JoinRoomModal({
       }
       onJoin(normalized);
     } catch {
-      setError('Unable to reach the server. Check your connection and try again.');
+      setError('Server multiplayer tidak dapat dijangkau. Periksa koneksi atau gunakan Enter Van (Solo).');
     } finally {
       setChecking(false);
     }
@@ -248,11 +274,12 @@ export function PublicRoomsModal({
     setError(null);
     try {
       const res = await fetch('/api/rooms/public');
-      if (!res.ok) throw new Error('failed');
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok || !ct.includes('application/json')) throw new Error('no-backend');
       const data = (await res.json()) as { rooms: PublicRoomSummary[] };
       setRooms(data.rooms);
     } catch {
-      setError('Could not load public rooms.');
+      setError('Daftar room publik memerlukan server multiplayer aktif. Di deployment static, kamu tetap bisa masuk mode Solo.');
     } finally {
       setLoading(false);
     }
@@ -277,7 +304,18 @@ export function PublicRoomsModal({
         </div>
 
         {loading && <p className="text-sm text-[#b2a392] py-6 text-center">Loading open vans...</p>}
-        {error && <p className="text-xs text-[#f28b75] py-4 text-center">{error}</p>}
+        {error && (
+          <div className="flex flex-col items-center gap-3 py-4 text-center">
+            <p className="text-xs text-[#f28b75]">{error}</p>
+            <button
+              type="button"
+              onClick={() => onJoin('RAINY1')}
+              className="min-h-[40px] px-4 rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] text-[#14100e] text-xs font-semibold cursor-pointer"
+            >
+              Enter Rainy Overlook (Solo)
+            </button>
+          </div>
+        )}
 
         {!loading && !error && rooms.length === 0 && (
           <p className="text-sm text-[#b2a392] py-6 text-center">No public rooms found yet.</p>
@@ -323,24 +361,50 @@ export function PublicRoomsModal({
 export function RoomSettingsModal({
   room,
   isHost,
+  isLocalMode,
   onClose,
   onUpdate,
 }: {
   room: RoomState;
   isHost: boolean;
+  isLocalMode?: boolean;
   onClose: () => void;
   onUpdate: (patch: Partial<RoomSettings>) => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const inviteUrl = `${window.location.origin}?room=${room.code}`;
 
   const copyInvite = async () => {
+    setCopyError(null);
     try {
-      await navigator.clipboard.writeText(inviteUrl);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(inviteUrl);
+      } else {
+        throw new Error('Clipboard API unavailable');
+      }
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
-      // ignore clipboard errors
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = inviteUrl;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (ok) {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 2000);
+        } else {
+          setCopyError(inviteUrl);
+        }
+      } catch {
+        setCopyError(inviteUrl);
+      }
     }
   };
 
@@ -391,6 +455,18 @@ export function RoomSettingsModal({
             );
           })}
         </div>
+
+        {copyError && (
+          <p className="text-[11px] text-[#cbbdad] break-all">
+            Copy manually: <span className="font-mono text-[#e8a468]">{copyError}</span>
+          </p>
+        )}
+
+        {isLocalMode && (
+          <p className="text-xs text-[#cbbdad]">
+            Solo (Offline) mode: Pengaturan privasi diterapkan untuk sesi lokal ini. Multiplayer online membutuhkan backend WebSocket.
+          </p>
+        )}
 
         {!isHost && (
           <p className="text-xs text-[#9c8c7c]">Only the room host can modify privacy permissions.</p>
