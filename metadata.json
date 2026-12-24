@@ -1,0 +1,6 @@
+{
+  "name": "VANSPACE",
+  "description": "Your Little Space, Anywhere. A cozy 3D multiplayer virtual hangout inside a modern camper van.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

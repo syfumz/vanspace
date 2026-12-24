@@ -1,0 +1,153 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fraunces", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-cabin-950: #110e0c;
+  --color-cabin-900: #191411;
+  --color-cabin-800: #231c18;
+  --color-cabin-700: #312721;
+  --color-cabin-600: #46382f;
+  --color-cream-100: #f6f0e8;
+  --color-cream-200: #e7ddd0;
+  --color-sand-400: #b2a392;
+  --color-sand-500: #8e7f6f;
+  --color-amber-warm: #d98a4e;
+  --color-amber-glow: #e8a468;
+  --color-terracotta: #b8603a;
+  --color-sage: #7c9678;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #14100e;
+    color: #f3ece2;
+    font-family: var(--font-sans);
+    touch-action: manipulation;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+  }
+
+  *:focus-visible {
+    outline: 2px solid #e8a468;
+    outline-offset: 2px;
+  }
+}
+
+/* Subtle warm range sliders */
+input[type="range"].van-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(246, 240, 232, 0.16);
+  cursor: pointer;
+}
+
+input[type="range"].van-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #e8a468;
+  border: 2px solid #191411;
+  transition: transform 0.15s ease;
+}
+
+input[type="range"].van-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+}
+
+input[type="range"].van-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #e8a468;
+  border: 2px solid #191411;
+}
+
+/* Quiet custom scrollbar inside drawers */
+.van-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.van-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.van-scroll::-webkit-scrollbar-thumb {
+  background: rgba(246, 240, 232, 0.18);
+  border-radius: 999px;
+}
+
+.van-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(246, 240, 232, 0.32);
+}
+
+/* Gentle floating emoji animation */
+@keyframes float-reaction {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(0.75);
+  }
+  15% {
+    opacity: 1;
+    transform: translate(-50%, -8px) scale(1.1);
+  }
+  80% {
+    opacity: 1;
+    transform: translate(-50%, -34px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -52px) scale(0.9);
+  }
+}
+
+.animate-reaction {
+  animation: float-reaction 2.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Panel entrance */
+@keyframes panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-panel-in {
+  animation: panel-in 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-reaction,
+  .animate-panel-in {
+    animation: none !important;
+  }
+  * {
+    transition-duration: 0.01ms !important;
+  }
+}
