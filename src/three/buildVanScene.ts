@@ -1,6 +1,18 @@
 import * as THREE from 'three';
-import type { LampState, QualityPreset, RadioState, TableState, TimeOfDay, TVState, WindowState } from '../shared/types';
+import type {
+  EnvironmentPreset,
+  LampState,
+  QualityPreset,
+  RadioState,
+  RainPreset,
+  TableState,
+  TimeOfDay,
+  TVState,
+  WindowState,
+} from '../shared/types';
+import { getRainPresetConfig } from '../shared/environment';
 import { createProceduralTextures, paintTvStandby, WindowGlassPainter } from './textures';
+import { buildOutdoorWorlds } from './outdoorWorlds';
 
 export interface VanSceneController {
   scene: THREE.Scene;
@@ -8,8 +20,11 @@ export interface VanSceneController {
   occluders: THREE.Object3D[];
   contactShadowTex: THREE.CanvasTexture;
   setQuality: (quality: QualityPreset) => void;
+  setThunderHandler: (cb: ((delayMs: number) => void) | null) => void;
   updateState: (params: {
     timeOfDay: TimeOfDay;
+    environmentPreset: EnvironmentPreset;
+    rainPreset: RainPreset;
     lamp: LampState;
     radio: RadioState;
     window: WindowState;
@@ -134,12 +149,20 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     roughness: 0.88,
     metalness: 0.0,
   });
-  const fabricMat = new THREE.MeshStandardMaterial({
-    color: 0xb6a490,
+  const fabricMat = new THREE.MeshPhysicalMaterial({
+    color: 0xbca995,
     map: tex.fabricMap,
     bumpMap: tex.fabricBump,
-    bumpScale: 0.028,
-    roughness: 0.96,
+    bumpScale: 0.036,
+    roughness: 0.94,
+    metalness: 0.0,
+    sheen: 0.45,
+    sheenRoughness: 0.85,
+    sheenColor: new THREE.Color(0xe6d4be),
+  });
+  const seamCordMat = new THREE.MeshStandardMaterial({
+    color: 0x8e7c6a,
+    roughness: 0.92,
     metalness: 0.0,
   });
   const rugMat = new THREE.MeshStandardMaterial({
@@ -206,7 +229,20 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     roughness: 0.2,
   });
   const fairyGlowMat = new THREE.MeshBasicMaterial({ color: 0xffcf88 });
-  const cityWinMat = new THREE.MeshBasicMaterial({ color: 0xffcc80 });
+  const brushedSteelMat = new THREE.MeshStandardMaterial({
+    color: 0x2a2725,
+    roughness: 0.26,
+    metalness: 0.84,
+  });
+  const coffeeLiquidMat = new THREE.MeshStandardMaterial({
+    color: 0x28170c,
+    roughness: 0.08,
+    metalness: 0.12,
+  });
+  const pageMat = new THREE.MeshStandardMaterial({
+    color: 0xe9dec8,
+    roughness: 0.9,
+  });
 
   // --- LIGHTING RIG (cinematic warm amber cabin vs cool indigo rainy night) ---
   const hemiLight = new THREE.HemisphereLight(
@@ -465,6 +501,12 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   curtainRight.position.set(winW / 2 + 0.08, 0, 0.12);
   windowGroup.add(curtainLeft);
   windowGroup.add(curtainRight);
+  // Decorative brass finials on curtain rod ends
+  [-1, 1].forEach((s) => {
+    const finial = new THREE.Mesh(new THREE.SphereGeometry(0.028, 12, 12), brassMat);
+    finial.position.set(s * (winW / 2 + 0.22), winH / 2 + 0.1, 0.12);
+    windowGroup.add(finial);
+  });
 
   // --- COZY BENCH SOFA (composite multi-part group under panoramic window) ---
   const sofaGroup = new THREE.Group();
@@ -484,47 +526,118 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     sofaGroup.add(pull);
   });
 
-  // 3 tufted boucle seat cushions
+  // Helper: softly rounded cushion geometry via ExtrudeGeometry bevel
+  const makeCushionGeo = (w: number, h: number, d: number, r = 0.045) => {
+    const s = new THREE.Shape();
+    const hw = w / 2 - r;
+    const hh = h / 2 - r;
+    s.moveTo(-hw, -hh - r);
+    s.lineTo(hw, -hh - r);
+    s.quadraticCurveTo(hw + r, -hh - r, hw + r, -hh);
+    s.lineTo(hw + r, hh);
+    s.quadraticCurveTo(hw + r, hh + r, hw, hh + r);
+    s.lineTo(-hw, hh + r);
+    s.quadraticCurveTo(-hw - r, hh + r, -hw - r, hh);
+    s.lineTo(-hw - r, -hh);
+    s.quadraticCurveTo(-hw - r, -hh - r, -hw, -hh - r);
+    const geo = new THREE.ExtrudeGeometry(s, {
+      depth: d,
+      bevelEnabled: true,
+      bevelThickness: 0.028,
+      bevelSize: 0.026,
+      bevelSegments: 3,
+      curveSegments: 6,
+    });
+    geo.center();
+    return geo;
+  };
+  const seatCushGeo = makeCushionGeo(0.68, 0.66, 0.09, 0.04);
+  seatCushGeo.rotateX(-Math.PI / 2);
+  const backCushGeo = makeCushionGeo(0.67, 0.39, 0.11, 0.042);
+
+  // 3 tufted boucle seat cushions with rounded corners & stitched piping seams
   [-0.73, 0, 0.73].forEach((x) => {
-    const seatCush = new THREE.Mesh(new THREE.BoxGeometry(0.71, 0.13, 0.7), fabricMat);
+    const seatCush = new THREE.Mesh(seatCushGeo, fabricMat);
     seatCush.position.set(x, 0.405, 0.02);
     seatCush.castShadow = true;
     seatCush.receiveShadow = true;
     sofaGroup.add(seatCush);
 
-    const backCush = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.42, 0.16), fabricMat);
+    // Front cushion piping seam cord
+    const frontPipe = new THREE.Mesh(new THREE.CylinderGeometry(0.007, 0.007, 0.66, 8), seamCordMat);
+    frontPipe.rotation.z = Math.PI / 2;
+    frontPipe.position.set(x, 0.468, 0.365);
+    sofaGroup.add(frontPipe);
+
+    const backCush = new THREE.Mesh(backCushGeo, fabricMat);
     backCush.position.set(x, 0.65, -0.26);
     backCush.rotation.x = -0.14;
     backCush.castShadow = true;
     sofaGroup.add(backCush);
+
+    // Tufted button indentations on backrest
+    [-0.16, 0.16].forEach((bx) => {
+      const tuft = new THREE.Mesh(new THREE.SphereGeometry(0.015, 8, 8), seamCordMat);
+      tuft.scale.set(1, 1, 0.55);
+      tuft.position.set(x + bx, 0.66, -0.185);
+      sofaGroup.add(tuft);
+    });
   });
 
-  // Throw pillows in warm terracotta, sage, cream
-  const pillowColors = [0xb8603a, 0x7c9678, 0xe8d9c5, 0xc88a4a];
+  // Sculpted plush square throw pillows in warm terracotta, sage, cream & ochre
+  const pillowColors = [0xb55d38, 0x6f8b6b, 0xe4d4be, 0xc08244];
   const pillowPositions: Array<[number, number, number, number]> = [
-    [-0.92, 0.59, -0.13, 0.25],
-    [-0.58, 0.56, -0.15, -0.22],
-    [0.54, 0.56, -0.15, 0.18],
-    [0.92, 0.59, -0.13, -0.28],
+    [-0.92, 0.6, -0.13, 0.25],
+    [-0.58, 0.57, -0.15, -0.2],
+    [0.54, 0.57, -0.15, 0.18],
+    [0.92, 0.6, -0.13, -0.26],
   ];
+  const pillowGeo = makeCushionGeo(0.29, 0.28, 0.075, 0.065);
   pillowPositions.forEach(([x, y, z, ry], i) => {
-    const pMat = new THREE.MeshStandardMaterial({ color: pillowColors[i], roughness: 0.96 });
-    const pillow = new THREE.Mesh(new THREE.SphereGeometry(0.165, 14, 12), pMat);
-    pillow.scale.set(1.05, 0.95, 0.42);
+    const pMat = new THREE.MeshPhysicalMaterial({
+      color: pillowColors[i],
+      bumpMap: tex.fabricBump,
+      bumpScale: 0.008,
+      roughness: 0.94,
+      sheen: 0.45,
+      sheenRoughness: 0.72,
+      sheenColor: new THREE.Color(0xfff1dc),
+    });
+    const pillow = new THREE.Mesh(pillowGeo, pMat);
     pillow.position.set(x, y, z);
-    pillow.rotation.set(-0.25, ry, 0.08 * (i % 2 === 0 ? 1 : -1));
+    pillow.rotation.set(-0.24, ry, 0.09 * (i % 2 === 0 ? 1 : -1));
     sofaGroup.add(pillow);
   });
 
-  // Draped knitted blanket over corner
-  const blanketMat = new THREE.MeshStandardMaterial({ color: 0xa45d3c, roughness: 0.97 });
-  const blanketTop = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.04, 0.56), blanketMat);
-  blanketTop.position.set(-0.88, 0.48, 0.08);
-  blanketTop.rotation.y = 0.08;
+  // Softly draped knitted throw blanket over corner with curved fold
+  const blanketMat = new THREE.MeshPhysicalMaterial({
+    color: 0x9b5435,
+    map: tex.fabricMap,
+    bumpMap: tex.fabricBump,
+    bumpScale: 0.015,
+    roughness: 0.96,
+    sheen: 0.5,
+    sheenRoughness: 0.8,
+  });
+  const blanketCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-0.88, 0.482, -0.14),
+    new THREE.Vector3(-0.88, 0.486, 0.16),
+    new THREE.Vector3(-0.88, 0.478, 0.35),
+    new THREE.Vector3(-0.88, 0.41, 0.39),
+    new THREE.Vector3(-0.88, 0.25, 0.392),
+  ]);
+  const blanketShape = new THREE.BoxGeometry(0.42, 0.028, 0.56);
+  const blanketTop = new THREE.Mesh(blanketShape, blanketMat);
+  blanketTop.position.set(-0.88, 0.484, 0.08);
+  blanketTop.rotation.y = 0.07;
   sofaGroup.add(blanketTop);
-  const blanketDrape = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.26, 0.04), blanketMat);
-  blanketDrape.position.set(-0.88, 0.35, 0.365);
-  sofaGroup.add(blanketDrape);
+  const blanketFold = new THREE.Mesh(
+    new THREE.TubeGeometry(blanketCurve, 14, 0.018, 6, false),
+    blanketMat,
+  );
+  blanketFold.scale.set(11.5, 1, 1);
+  blanketFold.position.x = -0.88 + 0.88 * 11.5;
+  sofaGroup.add(blanketFold);
 
   // Sofa invisible click proxy
   const sofaHit = new THREE.Mesh(
@@ -579,10 +692,10 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   tableGroup.position.set(0.0, 0, -0.02);
   vanGroup.add(tableGroup);
 
-  const tableBasePlate = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.24, 0.03, 18), matteBlackMat);
+  const tableBasePlate = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.24, 0.03, 18), brushedSteelMat);
   tableBasePlate.position.y = 0.03;
   tableGroup.add(tableBasePlate);
-  const tablePost = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.042, 0.64, 14), matteBlackMat);
+  const tablePost = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.042, 0.64, 14), brushedSteelMat);
   tablePost.position.y = 0.35;
   tablePost.castShadow = true;
   registerOccluder(tablePost);
@@ -593,8 +706,15 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   tableTop.receiveShadow = true;
   registerOccluder(tableTop);
   tableGroup.add(tableTop);
+  // Subtle brass edge inlay framing table perimeter
+  const edgeF = new THREE.Mesh(new THREE.BoxGeometry(0.99, 0.012, 0.008), brassMat);
+  edgeF.position.set(0, 0.68, 0.26);
+  tableGroup.add(edgeF);
+  const edgeB = edgeF.clone();
+  edgeB.position.z = -0.26;
+  tableGroup.add(edgeB);
 
-  // Ceramic Coffee Mug + brass coaster
+  // Ceramic Coffee Mug + dark coffee meniscus + brass coaster
   const coaster = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.008, 16), brassMat);
   coaster.position.set(-0.24, 0.708, 0.06);
   tableGroup.add(coaster);
@@ -602,12 +722,16 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   mug.position.set(-0.24, 0.752, 0.06);
   mug.castShadow = true;
   tableGroup.add(mug);
+  const coffeeDisc = new THREE.Mesh(new THREE.CircleGeometry(0.033, 14), coffeeLiquidMat);
+  coffeeDisc.rotation.x = -Math.PI / 2;
+  coffeeDisc.position.set(-0.24, 0.793, 0.06);
+  tableGroup.add(coffeeDisc);
   const mugHandle = new THREE.Mesh(new THREE.TorusGeometry(0.022, 0.006, 8, 12, Math.PI * 1.4), ceramicMat);
   mugHandle.position.set(-0.2, 0.752, 0.06);
   mugHandle.rotation.z = -Math.PI * 0.7;
   tableGroup.add(mugHandle);
 
-  // Vintage Brass Lantern / Candle
+  // Vintage Brass Lantern / Candle with wire cage bars
   const lanternGroup = new THREE.Group();
   lanternGroup.position.set(0.05, 0.704, -0.02);
   const lanternBase = new THREE.Mesh(new THREE.CylinderGeometry(0.058, 0.066, 0.026, 14), brassMat);
@@ -615,10 +739,16 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   lanternGroup.add(lanternBase);
   const lanternGlass = new THREE.Mesh(
     new THREE.CylinderGeometry(0.048, 0.048, 0.125, 14),
-    new THREE.MeshStandardMaterial({ color: 0xfff5e0, transparent: true, opacity: 0.35, roughness: 0.12, depthWrite: false }),
+    new THREE.MeshStandardMaterial({ color: 0xfff5e0, transparent: true, opacity: 0.35, roughness: 0.1, depthWrite: false }),
   );
   lanternGlass.position.y = 0.088;
   lanternGroup.add(lanternGlass);
+  for (let i = 0; i < 4; i++) {
+    const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
+    const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.003, 0.003, 0.14, 6), brassMat);
+    bar.position.set(Math.cos(a) * 0.052, 0.088, Math.sin(a) * 0.052);
+    lanternGroup.add(bar);
+  }
   const candleFlameMat = new THREE.MeshBasicMaterial({ color: 0xffc668 });
   const candleFlame = new THREE.Mesh(new THREE.SphereGeometry(0.018, 10, 10), candleFlameMat);
   candleFlame.scale.set(0.8, 1.4, 0.8);
@@ -627,17 +757,21 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   const lanternCap = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.06, 0.032, 14), brassMat);
   lanternCap.position.y = 0.165;
   lanternGroup.add(lanternCap);
-  const lanternLight = new THREE.PointLight(0xffa94d, 1.25, 2.8, 1.7);
+  const lanternLight = new THREE.PointLight(0xffa94d, 1.35, 3.0, 1.65);
   lanternLight.position.y = 0.11;
   lanternGroup.add(lanternLight);
   tableGroup.add(lanternGroup);
 
-  // Stacked hardcover books
-  const book1 = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.028, 0.13), new THREE.MeshStandardMaterial({ color: 0x4b5e4c, roughness: 0.85 }));
+  // Stacked hardcover books with visible cream page blocks
+  const book1 = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.028, 0.13), new THREE.MeshStandardMaterial({ color: 0x4b5e4c, roughness: 0.82 }));
   book1.position.set(0.29, 0.718, -0.06);
   book1.rotation.y = 0.18;
   tableGroup.add(book1);
-  const book2 = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.022, 0.115), new THREE.MeshStandardMaterial({ color: 0xa25d3b, roughness: 0.85 }));
+  const book1Pages = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.021, 0.122), pageMat);
+  book1Pages.position.set(0.293, 0.718, -0.056);
+  book1Pages.rotation.y = 0.18;
+  tableGroup.add(book1Pages);
+  const book2 = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.022, 0.115), new THREE.MeshStandardMaterial({ color: 0xa25d3b, roughness: 0.82 }));
   book2.position.set(0.29, 0.743, -0.06);
   book2.rotation.y = -0.1;
   tableGroup.add(book2);
@@ -852,6 +986,35 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     vanGroup.add(leaf);
   });
 
+  // Small books & brass clock accent on upper shelf
+  const sBook1 = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.22, 0.04), new THREE.MeshStandardMaterial({ color: 0x6f513d, roughness: 0.85 }));
+  sBook1.position.set(-1.98, 1.69, -0.15);
+  vanGroup.add(sBook1);
+  const sBook2 = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.19, 0.036), new THREE.MeshStandardMaterial({ color: 0x4d6150, roughness: 0.85 }));
+  sBook2.position.set(-1.98, 1.675, -0.2);
+  sBook2.rotation.x = 0.12;
+  vanGroup.add(sBook2);
+  const shelfVase = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.048, 0.14, 12), ceramicMat);
+  shelfVase.position.set(-1.96, 1.648, -0.5);
+  vanGroup.add(shelfVase);
+
+  // Brass rear wall reading sconce
+  const sconceMount = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.024, 14), brassMat);
+  sconceMount.rotation.z = Math.PI / 2;
+  sconceMount.position.set(-2.09, 1.48, -0.68);
+  vanGroup.add(sconceMount);
+  const sconceGlobe = new THREE.Mesh(new THREE.SphereGeometry(0.052, 12, 12), lampGlowMat);
+  sconceGlobe.position.set(-2.0, 1.48, -0.68);
+  vanGroup.add(sconceGlobe);
+
+  // Woven storage basket beside TV console
+  const basket = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.16, 0.13, 0.26, 14),
+    new THREE.MeshStandardMaterial({ color: 0x8f6b47, roughness: 0.96 }),
+  );
+  basket.position.set(-1.32, 0.13, 0.96);
+  vanGroup.add(basket);
+
   // Draped ceiling fairy lights
   const fairyPoints: THREE.Vector3[] = [];
   for (let i = 0; i <= 14; i++) {
@@ -877,105 +1040,15 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   fairyInst.computeBoundingSphere();
   vanGroup.add(fairyInst);
 
-  // --- OUTDOOR RAINY OVERLOOK (extends deep into fog, never a floating box) ---
-  const outdoorGroup = new THREE.Group();
-  outdoorGroup.name = 'OutdoorRainyWorld';
-  scene.add(outdoorGroup);
-
-  const roadMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: tex.asphaltMap,
-    bumpMap: tex.asphaltBump,
-    bumpScale: 0.02,
-    roughness: 0.28,
-    metalness: 0.14,
-  });
-  const roadMesh = new THREE.Mesh(new THREE.PlaneGeometry(160, 120), roadMat);
-  roadMesh.rotation.x = -Math.PI / 2;
-  roadMesh.position.set(0, -0.78, -28);
-  outdoorGroup.add(roadMesh);
-
-  // Wooden overlook guardrail just outside window
-  const railMat = new THREE.MeshStandardMaterial({ color: 0x3b3028, roughness: 0.85 });
-  for (let i = -4; i <= 4; i++) {
-    const post = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.9, 0.14), railMat);
-    post.position.set(i * 2.1, -0.35, -3.5);
-    outdoorGroup.add(post);
-  }
-  const topRail = new THREE.Mesh(new THREE.BoxGeometry(18, 0.1, 0.16), railMat);
-  topRail.position.set(0, 0.05, -3.5);
-  outdoorGroup.add(topRail);
-
-  // Distant rolling hills / skyline silhouettes
-  const buildingMat = new THREE.MeshStandardMaterial({ color: 0x181c24, roughness: 0.92 });
-  for (let i = 0; i < 22; i++) {
-    const bw = 2.2 + ((i * 1.7) % 3.4);
-    const bh = 3.5 + ((i * 2.9) % 8.5);
-    const bx = -24 + i * 2.3;
-    const bz = -20 - ((i * 5.3) % 14);
-    const bldg = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, bw * 0.7), buildingMat);
-    bldg.position.set(bx, bh / 2 - 1.2, bz);
-    outdoorGroup.add(bldg);
-  }
-
-  // Instanced glowing distant city windows positioned inside the window sightline
-  const winBoxGeo = new THREE.PlaneGeometry(0.32, 0.36);
-  const cityWinCount = 120;
-  const cityWins = new THREE.InstancedMesh(winBoxGeo, cityWinMat, cityWinCount);
-  let wi = 0;
-  for (let b = 0; b < 20 && wi < cityWinCount; b++) {
-    const bx = -20 + b * 2.1;
-    const bz = -17.5 - ((b * 4.7) % 12);
-    for (let r = 0; r < 6 && wi < cityWinCount; r++) {
-      _m.makeTranslation(
-        bx + ((r % 3) - 1) * 0.56,
-        0.15 + Math.floor(r / 2) * 1.1 + (b % 3) * 0.42,
-        bz,
-      );
-      cityWins.setMatrixAt(wi, _m);
-      wi += 1;
-    }
-  }
-  cityWins.computeBoundingSphere();
-  outdoorGroup.add(cityWins);
-
-  // Amber streetlamps along the overlook road
-  const streetLampGlowMat = new THREE.MeshBasicMaterial({ color: 0xffb86c });
-  [-6.2, 5.4].forEach((x) => {
-    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.065, 3.8, 8), matteBlackMat);
-    pole.position.set(x, 1.1, -4.6);
-    outdoorGroup.add(pole);
-    const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 10), streetLampGlowMat);
-    bulb.position.set(x, 2.95, -4.45);
-    outdoorGroup.add(bulb);
-  });
-
-  // Distant passing car light streak
-  const carLightMesh = new THREE.Mesh(
-    new THREE.SphereGeometry(0.22, 8, 8),
-    new THREE.MeshBasicMaterial({ color: 0xff5a4a }),
-  );
-  carLightMesh.position.set(-18, -0.1, -11);
-  outdoorGroup.add(carLightMesh);
-
-  // Falling outdoor rain streaks (LineSegments updated in-place, zero GC)
-  const rainCount = 360;
-  const rainPositions = new Float32Array(rainCount * 6);
-  const rainSeeds = new Float32Array(rainCount * 3);
-  for (let i = 0; i < rainCount; i++) {
-    rainSeeds[i * 3] = (Math.random() - 0.5) * 16;
-    rainSeeds[i * 3 + 1] = Math.random() * 7 - 0.5;
-    rainSeeds[i * 3 + 2] = -1.6 - Math.random() * 9.5;
-  }
-  const rainGeo = new THREE.BufferGeometry();
-  rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPositions, 3));
-  const rainMat = new THREE.LineBasicMaterial({ color: 0xb6cde0, transparent: true, opacity: 0.42 });
-  const rainLines = new THREE.LineSegments(rainGeo, rainMat);
-  rainLines.frustumCulled = false;
-  outdoorGroup.add(rainLines);
+  // --- OUTDOOR REALISTIC WORLDS (5 biomes + sky dome + rain + storm lightning) ---
+  const outdoorWorld = buildOutdoorWorlds(tex, maxAnisotropy, isSoftwareGl);
+  scene.add(outdoorWorld.root);
 
   // Dynamic state holders
-  let curWindow: WindowState = { fogLevel: 0.52, rainIntensity: 0.72, curtainOpen: 0.85, wipeSeed: 1, clearedPatches: [] };
+  let curEnv: EnvironmentPreset = 'mountain';
+  let curTime: TimeOfDay = 'night';
+  let curRainPreset: RainPreset = 'medium';
+  let curWindow: WindowState = { fogLevel: 0.52, rainIntensity: 0.58, curtainOpen: 0.85, wipeSeed: 1, clearedPatches: [] };
   let curLamp: LampState = { isOn: true, intensity: 1.0, warmth: 0.85 };
   let curRadio: RadioState = { isPlaying: false, stationIndex: 0, volume: 0.55 };
   let curTable: TableState = { lanternOn: true, mugSteam: true, bookOpen: true };
@@ -999,9 +1072,18 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   let lastMediaSrc = '';
   let lastTvPaint = 0;
   let lastGlassPaint = 0;
+  let baseKeyInt = TIME_PALETTES.night.keyInt;
+  let baseHemiInt = TIME_PALETTES.night.hemiInt;
+  let thunderHandler: ((delayMs: number) => void) | null = null;
+
+  function setThunderHandler(cb: ((delayMs: number) => void) | null) {
+    thunderHandler = cb;
+  }
 
   function updateState(params: {
     timeOfDay: TimeOfDay;
+    environmentPreset: EnvironmentPreset;
+    rainPreset: RainPreset;
     lamp: LampState;
     radio: RadioState;
     window: WindowState;
@@ -1010,41 +1092,49 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     screenVideoEl?: HTMLVideoElement | null;
     mediaImageEl?: HTMLImageElement | null;
   }) {
-    const pal = TIME_PALETTES[params.timeOfDay];
-    (scene.background as THREE.Color).setHex(pal.sky);
-    (scene.fog as THREE.FogExp2).color.setHex(pal.fog);
-    hemiLight.color.setHex(pal.hemiSky);
-    hemiLight.groundColor.setHex(pal.hemiGround);
-    hemiLight.intensity = pal.hemiInt;
-    outdoorKey.color.setHex(pal.keyColor);
-    outdoorKey.intensity = pal.keyInt;
-    cityWinMat.color.setHex(params.timeOfDay === 'day' ? 0x6b7c8a : 0xffcb80);
-    streetLampGlowMat.color.setHex(params.timeOfDay === 'day' ? 0xe5d9c8 : 0xffb86c);
-
+    curEnv = params.environmentPreset;
+    curTime = params.timeOfDay;
+    curRainPreset = params.rainPreset;
     curLamp = params.lamp;
     curRadio = params.radio;
     curWindow = params.window;
     curTable = params.table;
     curTv = params.tv;
 
+    outdoorWorld.applyEnvironment(curEnv, curTime, curWindow.rainIntensity, curRainPreset);
+    const framePal = outdoorWorld.updateFrame(0, 0).skyPalette;
+    (scene.background as THREE.Color).setHex(framePal.fog);
+    (scene.fog as THREE.FogExp2).color.setHex(framePal.fog);
+    (scene.fog as THREE.FogExp2).density = framePal.baseFogDensity;
+    hemiLight.color.setHex(framePal.hemiSky);
+    hemiLight.groundColor.setHex(framePal.hemiGround);
+    baseHemiInt = framePal.hemiInt;
+    hemiLight.intensity = baseHemiInt;
+    outdoorKey.color.setHex(framePal.keyColor);
+    baseKeyInt = framePal.keyInt;
+    outdoorKey.intensity = baseKeyInt;
+
+    // Cooler rainy moonlight bounce entering window vs warm cozy cabin interior
+    windowBounce.color.setHex(curTime === 'day' ? 0xc6dcf0 : curTime === 'evening' ? 0xc89a8e : 0x6f99ca);
+    windowBounce.intensity = (curTime === 'day' ? 1.05 : curTime === 'evening' ? 0.85 : 0.72) * (0.72 + curWindow.rainIntensity * 0.25);
+
     // Warmth tint on pendant light
     const warmColor = new THREE.Color(0xfff0dd).lerp(new THREE.Color(0xff9d4a), curLamp.warmth);
     pendantLight.color.copy(warmColor);
-    pendantLight.intensity = curLamp.isOn ? 2.35 * curLamp.intensity : 0.1;
-    sconceLight.intensity = curLamp.isOn ? 0.95 * curLamp.intensity : 0.08;
-    lampGlowMat.emissiveIntensity = curLamp.isOn ? 1.85 * curLamp.intensity : 0.08;
+    const rainWarmBoost = 1 + curWindow.rainIntensity * 0.12;
+    pendantLight.intensity = curLamp.isOn ? 2.45 * curLamp.intensity * rainWarmBoost : 0.1;
+    sconceLight.intensity = curLamp.isOn ? 1.05 * curLamp.intensity * rainWarmBoost : 0.08;
+    lampGlowMat.emissiveIntensity = curLamp.isOn ? 1.9 * curLamp.intensity : 0.08;
     fairyGlowMat.color.setHex(curLamp.isOn ? 0xffd08a : 0x5c4a38);
 
     // Table lantern & steam
     candleFlame.visible = curTable.lanternOn;
-    lanternLight.intensity = curTable.lanternOn ? 1.25 : 0;
+    lanternLight.intensity = curTable.lanternOn ? 1.35 : 0;
     steamGroup.visible = curTable.mugSteam;
 
     // Curtain open position
-    const openOffset = curWindow.curtainOpen * 0.42;
     curtainLeft.position.x = -winW / 2 - 0.14 + (1 - curWindow.curtainOpen) * 0.55;
     curtainRight.position.x = winW / 2 + 0.14 - (1 - curWindow.curtainOpen) * 0.55;
-    void openOffset;
 
     // TV texture routing: screen share > media image > dynamic canvas
     if (curTv.mode === 'screen' && params.screenVideoEl && params.screenVideoEl.readyState >= 2) {
@@ -1076,18 +1166,17 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
       tvScreenMat.emissiveIntensity = 0.65;
     }
 
-    // Immediate glass update when fog/wipe changes
-    glassPainter.update(0.016, curWindow.fogLevel, curWindow.rainIntensity, curWindow.clearedPatches);
-    rainMat.opacity = 0.08 + curWindow.rainIntensity * 0.45;
+    // Immediate glass update when fog/wipe/rain changes
+    const rCfg = getRainPresetConfig(curRainPreset);
+    glassPainter.update(0.016, curWindow.fogLevel, curWindow.rainIntensity, curWindow.clearedPatches, rCfg.windStrength);
   }
 
   function setQuality(q: QualityPreset) {
     activeQuality = q;
-    const drawCount = q === 'low' ? 140 : q === 'medium' ? 240 : rainCount;
-    rainGeo.setDrawRange(0, drawCount * 2);
+    outdoorWorld.setQuality(q);
     if (!isSoftwareGl) {
       outdoorKey.castShadow = q !== 'low';
-      const nextSize = q === 'high' ? 1024 : 512;
+      const nextSize = q === 'high' ? 2048 : 1024;
       if (outdoorKey.shadow.mapSize.width !== nextSize) {
         outdoorKey.shadow.mapSize.width = nextSize;
         outdoorKey.shadow.mapSize.height = nextSize;
@@ -1098,33 +1187,24 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   }
 
   function updateFrame(dt: number, elapsed: number) {
-    // Animate rain streaks (respecting active quality budget)
-    const pos = rainGeo.attributes.position as THREE.BufferAttribute;
-    const activeRainCount = activeQuality === 'low' ? 140 : activeQuality === 'medium' ? 240 : rainCount;
-    const speed = (6.5 + curWindow.rainIntensity * 8.5) * dt;
-    const streakLen = 0.28 + curWindow.rainIntensity * 0.35;
-    for (let i = 0; i < activeRainCount; i++) {
-      let y = rainSeeds[i * 3 + 1] - speed;
-      if (y < -1.1) y = 5.8 + Math.random() * 1.2;
-      rainSeeds[i * 3 + 1] = y;
-      const x = rainSeeds[i * 3];
-      const z = rainSeeds[i * 3 + 2];
-      const base = i * 6;
-      rainPositions[base] = x;
-      rainPositions[base + 1] = y;
-      rainPositions[base + 2] = z;
-      rainPositions[base + 3] = x + 0.05;
-      rainPositions[base + 4] = y - streakLen;
-      rainPositions[base + 5] = z;
-    }
-    pos.needsUpdate = true;
+    const outRes = outdoorWorld.updateFrame(dt, elapsed);
 
-    // Distant passing car glow
-    carLightMesh.position.x = -20 + ((elapsed * 3.4) % 44);
+    // Smooth storm lightning exterior illumination boost + delayed thunder sound
+    if (outRes.lightningBoost > 0.01) {
+      outdoorKey.intensity = baseKeyInt + outRes.lightningBoost * 2.2;
+      hemiLight.intensity = baseHemiInt + outRes.lightningBoost * 0.95;
+      windowBounce.intensity = 0.9 + outRes.lightningBoost * 1.4;
+    } else {
+      outdoorKey.intensity = baseKeyInt;
+      hemiLight.intensity = baseHemiInt;
+    }
+    if (outRes.thunderDelayMs !== null && thunderHandler) {
+      thunderHandler(outRes.thunderDelayMs);
+    }
 
     // Subtle candle flicker
     if (curTable.lanternOn) {
-      lanternLight.intensity = 1.15 + Math.sin(elapsed * 9.5) * 0.14 + Math.cos(elapsed * 15.2) * 0.08;
+      lanternLight.intensity = 1.25 + Math.sin(elapsed * 9.5) * 0.14 + Math.cos(elapsed * 15.2) * 0.08;
       candleFlame.scale.y = 1.35 + Math.sin(elapsed * 11.2) * 0.18;
     }
 
@@ -1154,10 +1234,11 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     }
 
     // Throttle dynamic window rain canvas update (saves CPU on software GL & Low quality)
-    const glassInterval = isSoftwareGl ? 0.35 : activeQuality === 'low' ? 0.2 : activeQuality === 'medium' ? 0.11 : 0.06;
+    const glassInterval = isSoftwareGl ? 0.35 : activeQuality === 'low' ? 0.18 : activeQuality === 'medium' ? 0.09 : 0.05;
     if (elapsed - lastGlassPaint > glassInterval) {
       lastGlassPaint = elapsed;
-      glassPainter.update(glassInterval, curWindow.fogLevel, curWindow.rainIntensity, curWindow.clearedPatches);
+      const rCfg = getRainPresetConfig(curRainPreset);
+      glassPainter.update(glassInterval, curWindow.fogLevel, curWindow.rainIntensity, curWindow.clearedPatches, rCfg.windStrength);
     }
 
     // Throttle TV standby canvas redraw
@@ -1249,6 +1330,7 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   }
 
   function dispose() {
+    outdoorWorld.dispose();
     tex.dispose();
     glassPainter.dispose();
     tvCanvasTex.dispose();
@@ -1268,6 +1350,7 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     occluders,
     contactShadowTex: tex.contactShadow,
     setQuality,
+    setThunderHandler,
     updateState,
     updateFrame,
     getTvScreenProjection,

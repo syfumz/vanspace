@@ -60,10 +60,151 @@ export const VAN_FURNITURE_OBSTACLES: Aabb3[] = [
 export const PITCH_MIN = -1.22; // ~-70 deg down
 export const PITCH_MAX = 1.18;  // ~+67 deg up
 
+// Strict Look-Only First-Person bounds (keeps view naturally inside interior walls/floor/ceiling)
+export const LOOK_PITCH_MIN = -0.78; // ~-45 deg down
+export const LOOK_PITCH_MAX = 0.72;  // ~+41 deg up
+export const LOOK_YAW_OFFSET_LIMIT = 2.05; // ~±117 deg around default view
+
+/**
+ * Single fixed comfortable First-Person eye anchor inside the van interior.
+ * Clear of walls, ceiling, floor, sofa back, table, pendant lamp, and captain seats.
+ */
+export const FIXED_CAMERA_ANCHOR: Vec3 = {
+  x: 0.86,
+  y: 1.28,
+  z: -0.32,
+};
+
+/**
+ * Default lounge direction framing the rainy panoramic window, sofa, table, lantern, lamp, and slat wall.
+ */
+export const DEFAULT_VIEW_TARGET: Vec3 = {
+  x: -0.38,
+  y: 1.06,
+  z: -0.22,
+};
+
+/**
+ * Exact center of the wall-mounted Smart TV display surface (buildVanScene.ts tvGroup + tvScreenMesh offset).
+ */
+export const TV_FOCUS_TARGET: Vec3 = {
+  x: -0.18,
+  y: 1.24,
+  z: 1.105,
+};
+
 export const EYE_HEIGHT_STANDING = 1.46;
 export const EYE_HEIGHT_SEATED = 1.08;
 export const EYE_HEIGHT_MIN = 0.72;
 export const EYE_HEIGHT_MAX = 1.72;
+
+export type PovPresetId = 'default' | 'sofa' | 'bed' | 'seat' | 'tv';
+
+export interface PovPreset {
+  id: PovPresetId;
+  label: string;
+  shortLabel: string;
+  description: string;
+  position: Vec3;
+  target: Vec3;
+  yawOffsetLimit: number;
+  pitchMin: number;
+  pitchMax: number;
+}
+
+/**
+ * Distinct, collision-free First-Person POV camera presets derived strictly
+ * from the actual van interior geometry (buildVanScene.ts).
+ */
+export const POV_PRESETS: Record<PovPresetId, PovPreset> = {
+  default: {
+    id: 'default',
+    label: 'Reset View',
+    shortLabel: 'Reset',
+    description: 'Initial balanced lounge view inside the van',
+    position: { ...FIXED_CAMERA_ANCHOR },
+    target: { ...DEFAULT_VIEW_TARGET },
+    yawOffsetLimit: LOOK_YAW_OFFSET_LIMIT,
+    pitchMin: LOOK_PITCH_MIN,
+    pitchMax: LOOK_PITCH_MAX,
+  },
+  sofa: {
+    id: 'sofa',
+    label: 'Sofa',
+    shortLabel: 'Sofa',
+    description: 'Seated on the center sofa overlooking the table, TV, and cabin',
+    position: { x: -0.05, y: 1.04, z: -0.62 },
+    target: { x: -0.06, y: 0.96, z: 0.92 },
+    yawOffsetLimit: 2.05,
+    pitchMin: -0.68,
+    pitchMax: 0.74,
+  },
+  bed: {
+    id: 'bed',
+    label: 'Bed',
+    shortLabel: 'Bed',
+    description: 'Reclined low on the lounge daybed gazing across the ceiling & window',
+    position: { x: -0.78, y: 0.72, z: -0.62 },
+    target: { x: 0.85, y: 1.38, z: -0.02 },
+    yawOffsetLimit: 1.85,
+    pitchMin: -0.45,
+    pitchMax: 1.05,
+  },
+  seat: {
+    id: 'seat',
+    label: 'Seat',
+    shortLabel: 'Seat',
+    description: 'Seated in the captain chair overlooking the sofa & panoramic window',
+    position: { x: 1.34, y: 1.12, z: -0.18 },
+    target: { x: -0.45, y: 0.98, z: -0.42 },
+    yawOffsetLimit: 1.95,
+    pitchMin: -0.68,
+    pitchMax: 0.72,
+  },
+  tv: {
+    id: 'tv',
+    label: 'TV View',
+    shortLabel: 'TV View',
+    description: 'Centered straight-on viewing angle facing the Smart TV screen',
+    position: { x: -0.18, y: 1.18, z: -0.22 },
+    target: { ...TV_FOCUS_TARGET },
+    yawOffsetLimit: 1.75,
+    pitchMin: -0.62,
+    pitchMax: 0.65,
+  },
+};
+
+export const POV_MENU_ORDER: Array<'sofa' | 'bed' | 'seat' | 'tv'> = ['sofa', 'bed', 'seat', 'tv'];
+
+export function getPovPreset(id: PovPresetId): PovPreset {
+  return POV_PRESETS[id] ?? POV_PRESETS.default;
+}
+
+export function getSafePovState(id: PovPresetId): {
+  id: PovPresetId;
+  position: Vec3;
+  yaw: number;
+  pitch: number;
+  centerYaw: number;
+  yawOffsetLimit: number;
+  pitchMin: number;
+  pitchMax: number;
+} {
+  const preset = getPovPreset(id);
+  const position = resolveCameraPosition(preset.position);
+  const angles = computeLookAngles(position, preset.target);
+  const clamped = clampLookAngles(angles.yaw, angles.pitch, angles.yaw, preset.yawOffsetLimit, preset.pitchMin, preset.pitchMax);
+  return {
+    id: preset.id,
+    position,
+    yaw: clamped.yaw,
+    pitch: clamped.pitch,
+    centerYaw: angles.yaw,
+    yawOffsetLimit: preset.yawOffsetLimit,
+    pitchMin: preset.pitchMin,
+    pitchMax: preset.pitchMax,
+  };
+}
 
 export function clampPitch(pitch: number): number {
   if (!Number.isFinite(pitch)) return 0;
@@ -76,6 +217,33 @@ export function normalizeYaw(yaw: number): number {
   while (y > Math.PI) y -= Math.PI * 2;
   while (y < -Math.PI) y += Math.PI * 2;
   return y;
+}
+
+export function shortestAngleDelta(from: number, to: number): number {
+  return normalizeYaw(to - from);
+}
+
+/**
+ * Clamps First-Person Look-Only yaw & pitch within natural interior rotation limits
+ * around `centerYaw` so the camera never flips or twists beyond the cabin sweep.
+ */
+export function clampLookAngles(
+  yaw: number,
+  pitch: number,
+  centerYaw: number,
+  maxYawOffset: number = LOOK_YAW_OFFSET_LIMIT,
+  minPitch: number = LOOK_PITCH_MIN,
+  maxPitch: number = LOOK_PITCH_MAX,
+): { yaw: number; pitch: number } {
+  const safePitch = Number.isFinite(pitch)
+    ? Math.max(minPitch, Math.min(maxPitch, pitch))
+    : 0;
+  const rel = shortestAngleDelta(centerYaw, yaw);
+  const clampedRel = Math.max(-maxYawOffset, Math.min(maxYawOffset, rel));
+  return {
+    yaw: normalizeYaw(centerYaw + clampedRel),
+    pitch: safePitch,
+  };
 }
 
 /**

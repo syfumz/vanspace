@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, RotateCw, X } from 'lucide-react';
 import type {
-  CameraPreset,
+  AudioSettings,
   CharacterConfig,
+  EnvironmentPreset,
   InteractiveTarget,
   PlayerState,
+  RainPreset,
   RoomState,
   TimeOfDay,
   UserPreferences,
   UserProfile,
 } from './shared/types';
+import { computeEffectiveGain, computeYouTubeAudioTarget } from './shared/audioMixer';
+import { getRainPresetConfig, inferRainPresetFromIntensity } from './shared/environment';
 import { normalizeRoomCode, SEATS, STANDING_SPOT } from './shared/validation';
 import {
   loadLocalProfile,
@@ -24,6 +28,7 @@ import { useMultiplayer } from './hooks/useMultiplayer';
 import { TV_OVERLAY_HEIGHT, TV_OVERLAY_WIDTH, VanViewport } from './components/VanViewport';
 import { TvYouTubePlayer, type YTPlayerHandle } from './components/TvYouTubePlayer';
 import type { YouTubeErrorInfo, YouTubeOEmbedMeta, YouTubePlayerStatus } from './shared/youtube';
+import type { PovPresetId } from './shared/cameraBounds';
 import { MainMenu } from './components/MainMenu';
 import {
   AboutModal,
@@ -59,7 +64,12 @@ export default function App() {
   const [titleModal, setTitleModal] = useState<TitleModal>('none');
   const [activePanel, setActivePanel] = useState<ActivePanel>('none');
   const [showSettingsInVan, setShowSettingsInVan] = useState(false);
-  const [cameraPreset, setCameraPreset] = useState<CameraPreset>('lounge');
+  const [isFocusTv, setIsFocusTv] = useState(false);
+  const [activePov, setActivePov] = useState<PovPresetId>('default');
+  const [viewTrigger, setViewTrigger] = useState<{ target: PovPresetId; nonce: number }>({
+    target: 'default',
+    nonce: 0,
+  });
   const [hudHidden, setHudHidden] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [toastError, setToastError] = useState<string | null>(null);
@@ -72,6 +82,8 @@ export default function App() {
   const [ytStatus, setYtStatus] = useState<YouTubePlayerStatus>('idle');
   const [ytErrorInfo, setYtErrorInfo] = useState<YouTubeErrorInfo | null>(null);
   const [ytMeta, setYtMeta] = useState<YouTubeOEmbedMeta | null>(null);
+  const [ytAutoplayMuted, setYtAutoplayMuted] = useState(false);
+  const [playGestureNonce, setPlayGestureNonce] = useState(0);
   const [focusUrlNonce, setFocusUrlNonce] = useState(0);
   const [ytPlayerHandle, setYtPlayerHandle] = useState<YTPlayerHandle | null>(null);
   const [tvSeekNonce, setTvSeekNonce] = useState(0);
@@ -85,17 +97,55 @@ export default function App() {
     audioRef.current = new VanAudioEngine();
   }
 
+  const updateAudioPrefs = useCallback((patch: Partial<AudioSettings>) => {
+    setPrefs((prev) => {
+      const nextAudio: AudioSettings = { ...prev.audio, ...patch };
+      if (typeof patch.masterMuted === 'boolean') {
+        nextAudio.muted = patch.masterMuted;
+      } else if (typeof patch.muted === 'boolean') {
+        nextAudio.masterMuted = patch.muted;
+      }
+      return { ...prev, audio: nextAudio };
+    });
+  }, []);
+
+  const handlePlayWithGesture = useCallback(() => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('button');
+    setYtAutoplayMuted(false);
+    setPlayGestureNonce((n) => n + 1);
+  }, []);
+
+  const handleChangeEnvironment = useCallback((environmentPreset: EnvironmentPreset) => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('button');
+    setPrefs((prev) => ({ ...prev, environmentPreset }));
+  }, []);
+
+  const handleThunder = useCallback((delayMs: number) => {
+    audioRef.current?.scheduleThunder(delayMs, 0.9);
+  }, []);
+
   const showError = useCallback((msg: string) => {
     setToastError(msg);
+    audioRef.current?.playSfx('notify');
   }, []);
 
   const mp = useMultiplayer({
     userId: profile.id,
     nickname: profile.nickname,
     character: profile.character,
-    voiceVolume: prefs.audio.muted ? 0 : prefs.audio.voice,
+    voiceVolume: computeEffectiveGain(prefs.audio, 'voice'),
     onError: showError,
   });
+
+  const handleChangeRainPreset = useCallback((rainPreset: RainPreset) => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('button');
+    const cfg = getRainPresetConfig(rainPreset);
+    setPrefs((prev) => ({ ...prev, rainPreset }));
+    mp.updateWindow({ rainIntensity: cfg.rainIntensity, fogLevel: cfg.targetFogGlass });
+  }, [mp.updateWindow]);
 
   // Sync profile from backend once on boot
   useEffect(() => {
@@ -123,9 +173,9 @@ export default function App() {
   useEffect(() => {
     if (mp.room) {
       audioRef.current?.setEnvironment(mp.room.window.rainIntensity, mp.room.timeOfDay);
-      audioRef.current?.setRadio(mp.room.radio.isPlaying, mp.room.radio.stationIndex, mp.room.radio.volume);
+      audioRef.current?.setRadio(mp.room.radio.isPlaying, mp.room.radio.stationIndex);
     }
-  }, [mp.room?.window.rainIntensity, mp.room?.timeOfDay, mp.room?.radio.isPlaying, mp.room?.radio.stationIndex, mp.room?.radio.volume]);
+  }, [mp.room?.window.rainIntensity, mp.room?.timeOfDay, mp.room?.radio.isPlaying, mp.room?.radio.stationIndex]);
 
   // Keep hidden video element fed for 3D TV screen-share WebGL VideoTexture
   useEffect(() => {
@@ -163,6 +213,7 @@ export default function App() {
       setYtStatus('idle');
       setYtErrorInfo(null);
       setYtMeta(null);
+      setYtAutoplayMuted(false);
     }
   }, [mp.room?.tv.mode, mp.room?.tv.videoId]);
 
@@ -272,11 +323,25 @@ export default function App() {
     }
   };
 
+  const handleSelectPov = useCallback((preset: PovPresetId) => {
+    audioRef.current?.playSfx('soft');
+    setActivePov(preset);
+    setIsFocusTv(preset === 'tv');
+    setViewTrigger((prev) => ({ target: preset, nonce: prev.nonce + 1 }));
+  }, []);
+
+  const handleFocusTv = useCallback(() => {
+    handleSelectPov('tv');
+  }, [handleSelectPov]);
+
   const leaveToMenu = () => {
     mp.leaveRoom();
     setActivePanel('none');
     setShowSettingsInVan(false);
     setHudHidden(false);
+    setActivePov('default');
+    setIsFocusTv(false);
+    setViewTrigger({ target: 'default', nonce: 0 });
     setYtStatus('idle');
     setYtErrorInfo(null);
     setYtMeta(null);
@@ -449,6 +514,7 @@ export default function App() {
     [mp.updateTv],
   );
 
+  const ytAudioTarget = useMemo(() => computeYouTubeAudioTarget(prefs.audio), [prefs.audio]);
   const showYoutubePlayer = mode === 'playing' && displayedRoom.tv.mode === 'youtube' && Boolean(displayedRoom.tv.videoId);
   const tvInteractive = !showSettingsInVan && activePanel !== 'privacy' && activePanel !== 'character';
 
@@ -459,16 +525,22 @@ export default function App() {
         room={displayedRoom}
         players={previewPlayers}
         youId={mp.youId}
-        cameraPreset={cameraPreset}
+        viewTrigger={viewTrigger}
+        activePov={activePov}
+        isFocusTv={isFocusTv}
         isTitleMode={mode === 'title'}
         isSeated={isSeated}
         hudHidden={hudHidden}
         quality={prefs.quality}
+        environmentPreset={prefs.environmentPreset}
+        rainPreset={prefs.rainPreset}
         cameraSensitivity={prefs.cameraSensitivity}
         showPlayerLabels={prefs.showPlayerLabels}
         screenVideoEl={screenVideoEl}
         mediaImageEl={mediaImageEl}
         tvOverlayRef={tvOverlayRef}
+        onThunder={handleThunder}
+        onManualLook={() => setIsFocusTv(false)}
         onInteract={handleSceneInteract}
         onWipeWindow={(uv) => mp.wipeWindow(uv.x, uv.y, 0.085)}
       />
@@ -498,7 +570,8 @@ export default function App() {
           <TvYouTubePlayer
             videoId={displayedRoom.tv.videoId}
             isPlaying={displayedRoom.tv.isPlaying}
-            volume={prefs.audio.muted ? 0 : displayedRoom.tv.volume * prefs.audio.video}
+            volumePercent={ytAudioTarget.volumePercent}
+            shouldMute={ytAudioTarget.shouldMute}
             startSeconds={
               tvSeekNonce > 0
                 ? tvSeekTarget
@@ -508,10 +581,12 @@ export default function App() {
                   )
             }
             seekNonce={tvSeekNonce}
+            playGestureNonce={playGestureNonce}
             interactive={tvInteractive}
             onStatusChange={setYtStatus}
             onError={setYtErrorInfo}
             onMetaLoaded={setYtMeta}
+            onAutoplayMuted={setYtAutoplayMuted}
             onTryAnotherVideo={handleTryAnotherVideo}
             onPlayerHandle={setYtPlayerHandle}
             onUserPlaybackChange={handleUserPlaybackChange}
@@ -560,7 +635,13 @@ export default function App() {
         />
       )}
       {mode === 'title' && titleModal === 'settings' && (
-        <SettingsModal prefs={prefs} onChange={setPrefs} onClose={() => setTitleModal('none')} />
+        <SettingsModal
+          prefs={prefs}
+          onChange={setPrefs}
+          onResetAudio={() => audioRef.current?.playSfx('button')}
+          onTestSfx={() => audioRef.current?.playSfx('notify')}
+          onClose={() => setTitleModal('none')}
+        />
       )}
       {mode === 'title' && titleModal === 'about' && (
         <AboutModal onClose={() => setTitleModal('none')} />
@@ -572,7 +653,7 @@ export default function App() {
           <HudDock
             room={displayedRoom}
             status={mp.status}
-            cameraPreset={cameraPreset}
+            activePov={activePov}
             isSeated={isSeated}
             micEnabled={mp.micEnabled}
             unreadCount={mp.unreadCount}
@@ -580,10 +661,7 @@ export default function App() {
             hudHidden={hudHidden}
             activePanel={activePanel}
             onToggleHudHidden={() => setHudHidden((h) => !h)}
-            onCameraPreset={(p) => {
-              audioRef.current?.playSfx('soft');
-              setCameraPreset(p);
-            }}
+            onSelectPov={handleSelectPov}
             onToggleSit={() => toggleSit()}
             onEmote={(a) => {
               audioRef.current?.playSfx('soft');
@@ -595,9 +673,14 @@ export default function App() {
             }}
             onOpenPanel={(panel) => {
               audioRef.current?.unlock();
+              audioRef.current?.playSfx('button');
               setActivePanel(panel);
             }}
-            onOpenSettings={() => setShowSettingsInVan(true)}
+            onOpenSettings={() => {
+              audioRef.current?.unlock();
+              audioRef.current?.playSfx('button');
+              setShowSettingsInVan(true);
+            }}
             onToggleFullscreen={() => void toggleFullscreen()}
             onLeave={leaveToMenu}
             onNotify={showError}
@@ -632,10 +715,14 @@ export default function App() {
               ytStatus={ytStatus}
               ytErrorInfo={ytErrorInfo}
               ytMeta={ytMeta}
+              ytAutoplayMuted={ytAutoplayMuted}
               ytPlayerHandle={ytPlayerHandle}
+              audioSettings={prefs.audio}
               focusUrlNonce={focusUrlNonce}
+              onChangeAudio={updateAudioPrefs}
+              onPlayWithGesture={handlePlayWithGesture}
               onTryAnotherVideo={handleTryAnotherVideo}
-              onFocusTvCamera={() => setCameraPreset('cinema')}
+              onFocusTvCamera={handleFocusTv}
               onClose={() => setActivePanel('none')}
               onUpdateTv={mp.updateTv}
               onSeekTv={handleSeekTv}
@@ -650,18 +737,36 @@ export default function App() {
 
           {activePanel === 'atmosphere' && (
             <AtmospherePanel
+              environmentPreset={prefs.environmentPreset}
+              rainPreset={prefs.rainPreset}
               timeOfDay={displayedRoom.timeOfDay}
               lamp={displayedRoom.lamp}
               radio={displayedRoom.radio}
               windowState={displayedRoom.window}
               table={displayedRoom.table}
+              audioSettings={prefs.audio}
               canControlRadio={canControlRadio}
               canControlAtmosphere={canControlAtmosphere}
               onClose={() => setActivePanel('none')}
+              onChangeAudio={updateAudioPrefs}
+              onChangeEnvironment={handleChangeEnvironment}
+              onChangeRainPreset={handleChangeRainPreset}
               onUpdateTime={mp.updateTimeOfDay}
               onUpdateLamp={mp.updateLamp}
-              onUpdateRadio={mp.updateRadio}
-              onUpdateWindow={mp.updateWindow}
+              onUpdateRadio={(patch) => {
+                audioRef.current?.unlock();
+                if (typeof patch.isPlaying === 'boolean' || typeof patch.stationIndex === 'number') {
+                  audioRef.current?.playSfx('switch');
+                }
+                mp.updateRadio(patch);
+              }}
+              onUpdateWindow={(patch) => {
+                if (typeof patch.rainIntensity === 'number') {
+                  const inferred = inferRainPresetFromIntensity(patch.rainIntensity);
+                  setPrefs((prev) => (prev.rainPreset === inferred ? prev : { ...prev, rainPreset: inferred }));
+                }
+                mp.updateWindow(patch);
+              }}
               onUpdateTable={mp.updateTable}
             />
           )}
@@ -690,7 +795,28 @@ export default function App() {
           )}
 
           {showSettingsInVan && (
-            <SettingsModal prefs={prefs} onChange={setPrefs} onClose={() => setShowSettingsInVan(false)} />
+            <SettingsModal
+              prefs={prefs}
+              onChange={setPrefs}
+              onResetAudio={() => audioRef.current?.playSfx('button')}
+              onTestSfx={() => audioRef.current?.playSfx('notify')}
+              onClose={() => setShowSettingsInVan(false)}
+            />
+          )}
+
+          {/* Subtle active Focus TV indicator */}
+          {isFocusTv && (
+            <div
+              data-testid="focus-tv-indicator"
+              className="pointer-events-none fixed top-14 sm:top-16 left-3 sm:left-4 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium text-[#f6f0e8]"
+              style={{
+                backgroundColor: 'rgba(22, 17, 14, 0.84)',
+                border: '1px solid rgba(217, 138, 78, 0.5)',
+              }}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-[#e8a468]" aria-hidden="true" />
+              Focus TV
+            </div>
           )}
 
           {/* Subtle mobile portrait landscape suggestion (dismissible, non-blocking) */}

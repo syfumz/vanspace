@@ -1,4 +1,6 @@
 export type TimeOfDay = 'day' | 'evening' | 'night';
+export type EnvironmentPreset = 'mountain' | 'lakeside' | 'countryside' | 'forest' | 'city';
+export type RainPreset = 'off' | 'light' | 'medium' | 'heavy' | 'storm';
 export type QualityPreset = 'low' | 'medium' | 'high';
 export type CameraPreset = 'lounge' | 'window' | 'cinema' | 'orbit' | 'overview';
 export type EmoteType = 'idle' | 'sit' | 'walk' | 'wave' | 'laugh' | 'dance';
@@ -138,13 +140,21 @@ export interface SharedMediaItem {
 }
 
 export interface AudioSettings {
-  environment: number; // 0..1
-  music: number; // 0..1
-  radio: number; // 0..1
-  video: number; // 0..1
-  voice: number; // 0..1
-  sfx: number; // 0..1
-  muted: boolean;
+  master: number; // 0..1 — multiplies all audio channels
+  masterMuted: boolean;
+  video: number; // 0..1 — YouTube TV volume
+  videoMuted: boolean;
+  rain: number; // 0..1 — Rain sound volume
+  rainMuted: boolean;
+  radio: number; // 0..1 — Radio / Music volume
+  radioMuted: boolean;
+  ambient: number; // 0..1 — Wind & interior ambient tone
+  ambientMuted: boolean;
+  sfx: number; // 0..1 — Button / interaction / notification SFX
+  sfxMuted: boolean;
+  voice: number; // 0..1 — Voice chat volume
+  voiceMuted: boolean;
+  muted: boolean; // Kept synced with masterMuted for backward compatibility
 }
 
 export interface UserPreferences {
@@ -152,6 +162,8 @@ export interface UserPreferences {
   cameraSensitivity: number; // 0.3..2
   showPlayerLabels: boolean;
   autoLandscapeHint: boolean;
+  environmentPreset: EnvironmentPreset;
+  rainPreset: RainPreset;
   audio: AudioSettings;
 }
 

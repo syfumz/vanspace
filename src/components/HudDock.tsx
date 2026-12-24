@@ -1,11 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Armchair,
-  Camera,
+  BedDouble,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
+  Focus,
   LogOut,
   Maximize2,
   MessageSquare,
@@ -13,19 +14,23 @@ import {
   MicOff,
   Minimize2,
   Radio,
+  RotateCcw,
   Settings,
   Shield,
   Smile,
+  Sofa,
   Tv,
   UserRound,
 } from 'lucide-react';
-import type { CameraPreset, EmoteType, RoomState } from '../shared/types';
+import type { EmoteType, RoomState } from '../shared/types';
+import type { PovPresetId } from '../shared/cameraBounds';
+import { POV_MENU_ORDER, POV_PRESETS } from '../shared/cameraBounds';
 import type { ConnectionStatus } from '../hooks/useMultiplayer';
 
 interface HudDockProps {
   room: RoomState | null;
   status: ConnectionStatus;
-  cameraPreset: CameraPreset;
+  activePov: PovPresetId;
   isSeated: boolean;
   micEnabled: boolean;
   unreadCount: number;
@@ -33,7 +38,7 @@ interface HudDockProps {
   hudHidden: boolean;
   activePanel: 'none' | 'chat' | 'media' | 'atmosphere' | 'character' | 'privacy';
   onToggleHudHidden: () => void;
-  onCameraPreset: (preset: CameraPreset) => void;
+  onSelectPov: (preset: PovPresetId) => void;
   onToggleSit: () => void;
   onEmote: (action: EmoteType) => void;
   onToggleMic: () => void;
@@ -44,17 +49,17 @@ interface HudDockProps {
   onNotify?: (msg: string) => void;
 }
 
-const CAMERA_LABELS: Array<{ id: CameraPreset; label: string }> = [
-  { id: 'lounge', label: 'Lounge' },
-  { id: 'window', label: 'Window' },
-  { id: 'cinema', label: 'TV' },
-  { id: 'overview', label: 'Wide' },
-];
+const POV_ICONS: Record<'sofa' | 'bed' | 'seat' | 'tv', typeof Sofa> = {
+  sofa: Sofa,
+  bed: BedDouble,
+  seat: Armchair,
+  tv: Tv,
+};
 
 export function HudDock({
   room,
   status,
-  cameraPreset,
+  activePov,
   isSeated,
   micEnabled,
   unreadCount,
@@ -62,7 +67,7 @@ export function HudDock({
   hudHidden,
   activePanel,
   onToggleHudHidden,
-  onCameraPreset,
+  onSelectPov,
   onToggleSit,
   onEmote,
   onToggleMic,
@@ -74,7 +79,47 @@ export function HudDock({
 }: HudDockProps) {
   const [copied, setCopied] = useState(false);
   const [showEmotes, setShowEmotes] = useState(false);
-  const [showCams, setShowCams] = useState(false);
+  const [showPovMenu, setShowPovMenu] = useState(false);
+  const dockRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (hudHidden || activePanel !== 'none') {
+      setShowPovMenu(false);
+      setShowEmotes(false);
+    }
+  }, [hudHidden, activePanel]);
+
+  useEffect(() => {
+    if (!showPovMenu && !showEmotes) return;
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (dockRef.current && !dockRef.current.contains(e.target as Node)) {
+        setShowPovMenu(false);
+        setShowEmotes(false);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setShowPovMenu(false);
+        setShowEmotes(false);
+      }
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [showPovMenu, showEmotes]);
+
+  const povButtonLabel = activePov === 'default' ? 'POV' : POV_PRESETS[activePov].shortLabel;
+  const povButtonAriaLabel =
+    activePov === 'default'
+      ? 'Focus and camera POV menu'
+      : `Camera POV menu (active: ${POV_PRESETS[activePov].label})`;
 
   const copyInvite = async () => {
     if (!room) return;
@@ -223,33 +268,73 @@ export function HudDock({
       </div>
 
       {/* Collapsible bottom unified control dock */}
-      <div className="flex flex-col items-center gap-1.5">
-        {/* Popover pickers attached neatly above dock */}
-        {!hudHidden && showCams && (
+      <div ref={dockRef} className="flex flex-col items-center gap-1.5">
+        {!hudHidden && showPovMenu && (
           <div
-            className="pointer-events-auto flex items-center gap-1 p-1 rounded-lg animate-panel-in"
+            data-testid="pov-popup"
+            role="group"
+            aria-label="Camera POV positions"
+            className="pointer-events-auto flex items-center gap-0.5 sm:gap-1 p-1 rounded-xl max-w-[96vw] animate-panel-in"
             style={{ backgroundColor: 'rgba(22, 17, 14, 0.94)', border: '1px solid rgba(246, 240, 232, 0.14)' }}
           >
-            {CAMERA_LABELS.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                onClick={() => {
-                  onCameraPreset(c.id);
-                  setShowCams(false);
-                }}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap ${
-                  cameraPreset === c.id ? 'bg-[#d98a4e] text-[#14100e]' : 'text-[#e7ddd0] hover:bg-[#312721]'
-                }`}
-              >
-                {c.label}
-              </button>
-            ))}
+            {POV_MENU_ORDER.map((id) => {
+              const preset = POV_PRESETS[id];
+              const Icon = POV_ICONS[id];
+              const active = activePov === id;
+              const mobileLabel = id === 'tv' ? 'TV' : preset.label;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  data-testid={`pov-btn-${id}`}
+                  aria-label={preset.label}
+                  aria-pressed={active}
+                  title={preset.description}
+                  onClick={() => {
+                    onSelectPov(id);
+                    setShowPovMenu(false);
+                  }}
+                  className={`min-h-[38px] px-2 sm:px-3 rounded-lg flex items-center gap-1 sm:gap-1.5 text-[11px] sm:text-xs font-medium cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-[#d98a4e] text-[#14100e]'
+                      : 'text-[#e7ddd0] hover:bg-[#312721] hover:text-[#f6f0e8]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="sm:hidden">{mobileLabel}</span>
+                  <span className="hidden sm:inline">{preset.label}</span>
+                </button>
+              );
+            })}
+
+            <div className="w-px h-5 bg-[#f6f0e8]/12 mx-0.5 shrink-0" aria-hidden="true" />
+
+            <button
+              type="button"
+              data-testid="pov-btn-reset"
+              aria-label="Reset View"
+              aria-pressed={activePov === 'default'}
+              title={POV_PRESETS.default.description}
+              onClick={() => {
+                onSelectPov('default');
+                setShowPovMenu(false);
+              }}
+              className={`min-h-[38px] px-2 sm:px-2.5 rounded-lg flex items-center gap-1 sm:gap-1.5 text-[11px] sm:text-xs font-medium cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                activePov === 'default'
+                  ? 'bg-[#312721] text-[#f6f0e8] border border-[#d98a4e]/45'
+                  : 'text-[#cbbdad] hover:bg-[#312721] hover:text-[#f6f0e8]'
+              }`}
+            >
+              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+              <span className="sm:hidden">Reset</span>
+              <span className="hidden sm:inline">Reset View</span>
+            </button>
           </div>
         )}
 
         {!hudHidden && showEmotes && (
           <div
+            data-testid="emote-popup"
             className="pointer-events-auto flex items-center gap-1 p-1 rounded-lg animate-panel-in"
             style={{ backgroundColor: 'rgba(22, 17, 14, 0.94)', border: '1px solid rgba(246, 240, 232, 0.14)' }}
           >
@@ -286,28 +371,43 @@ export function HudDock({
             className="pointer-events-auto flex items-center gap-1 p-1.5 rounded-xl max-w-[96vw] overflow-x-auto van-scroll"
             style={{ backgroundColor: 'rgba(22, 17, 14, 0.92)', border: '1px solid rgba(246, 240, 232, 0.14)' }}
           >
-            <DockButton
-              icon={Camera}
-              label="Camera"
-              active={showCams}
+            <button
+              type="button"
+              data-testid="pov-menu-btn"
               onClick={() => {
-                setShowCams((s) => !s);
                 setShowEmotes(false);
+                setShowPovMenu((s) => !s);
               }}
-            />
+              aria-label={povButtonAriaLabel}
+              aria-expanded={showPovMenu}
+              aria-haspopup="true"
+              title="Pilih posisi kamera & Focus TV"
+              className={`min-h-[40px] px-2 sm:px-2.5 lg:px-3 rounded-lg flex items-center gap-1.5 text-xs font-medium cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                showPovMenu || activePov !== 'default'
+                  ? 'bg-[#d98a4e] text-[#14100e]'
+                  : 'text-[#e7ddd0] hover:bg-[#312721] hover:text-[#f6f0e8]'
+              }`}
+            >
+              <Focus className="w-4 h-4 shrink-0" />
+              <span className="hidden md:inline">{povButtonLabel}</span>
+            </button>
             <DockButton
               icon={Armchair}
               label={isSeated ? 'Stand' : 'Sit'}
               active={isSeated}
-              onClick={onToggleSit}
+              onClick={() => {
+                setShowPovMenu(false);
+                setShowEmotes(false);
+                onToggleSit();
+              }}
             />
             <DockButton
               icon={Smile}
               label="Emote"
               active={showEmotes}
               onClick={() => {
+                setShowPovMenu(false);
                 setShowEmotes((s) => !s);
-                setShowCams(false);
               }}
             />
             <div className="w-px h-6 bg-[#f6f0e8]/12 mx-0.5 shrink-0" aria-hidden="true" />
@@ -315,31 +415,51 @@ export function HudDock({
               icon={Tv}
               label="TV"
               active={activePanel === 'media'}
-              onClick={() => onOpenPanel(activePanel === 'media' ? 'none' : 'media')}
+              onClick={() => {
+                setShowPovMenu(false);
+                setShowEmotes(false);
+                onOpenPanel(activePanel === 'media' ? 'none' : 'media');
+              }}
             />
             <DockButton
               icon={Radio}
               label="Vibe"
               active={activePanel === 'atmosphere'}
-              onClick={() => onOpenPanel(activePanel === 'atmosphere' ? 'none' : 'atmosphere')}
+              onClick={() => {
+                setShowPovMenu(false);
+                setShowEmotes(false);
+                onOpenPanel(activePanel === 'atmosphere' ? 'none' : 'atmosphere');
+              }}
             />
             <DockButton
               icon={MessageSquare}
               label={unreadCount > 0 ? `Chat (${unreadCount})` : 'Chat'}
               active={activePanel === 'chat'}
-              onClick={() => onOpenPanel(activePanel === 'chat' ? 'none' : 'chat')}
+              onClick={() => {
+                setShowPovMenu(false);
+                setShowEmotes(false);
+                onOpenPanel(activePanel === 'chat' ? 'none' : 'chat');
+              }}
             />
             <DockButton
               icon={micEnabled ? Mic : MicOff}
               label={micEnabled ? 'Mute' : 'Mic'}
               active={micEnabled}
-              onClick={onToggleMic}
+              onClick={() => {
+                setShowPovMenu(false);
+                setShowEmotes(false);
+                onToggleMic();
+              }}
             />
             <DockButton
               icon={UserRound}
               label="Look"
               active={activePanel === 'character'}
-              onClick={() => onOpenPanel(activePanel === 'character' ? 'none' : 'character')}
+              onClick={() => {
+                setShowPovMenu(false);
+                setShowEmotes(false);
+                onOpenPanel(activePanel === 'character' ? 'none' : 'character');
+              }}
             />
           </nav>
         )}
@@ -351,11 +471,13 @@ export function HudDock({
 function DockButton({
   icon: Icon,
   label,
+  title,
   active,
   onClick,
 }: {
   icon: React.ComponentType<{ className?: string }>;
   label: string;
+  title?: string;
   active: boolean;
   onClick: () => void;
 }) {
@@ -363,14 +485,17 @@ function DockButton({
     <button
       type="button"
       onClick={onClick}
-      className={`min-h-[40px] px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-xs font-medium cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+      aria-label={label}
+      aria-pressed={active}
+      title={title || label}
+      className={`min-h-[40px] px-2 sm:px-2.5 lg:px-3 rounded-lg flex items-center gap-1.5 text-xs font-medium cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
         active
           ? 'bg-[#d98a4e] text-[#14100e]'
           : 'text-[#e7ddd0] hover:bg-[#312721] hover:text-[#f6f0e8]'
       }`}
     >
       <Icon className="w-4 h-4 shrink-0" />
-      <span className="hidden sm:inline">{label}</span>
+      <span className="hidden md:inline">{label}</span>
     </button>
   );
 }

@@ -18,8 +18,10 @@ export interface YTPlayerHandle {
   pauseVideo: () => void;
   seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
   setVolume: (vol: number) => void;
+  getVolume?: () => number;
   mute: () => void;
   unMute: () => void;
+  isMuted?: () => boolean;
   getCurrentTime: () => number;
   getPlayerState: () => number;
   destroy: () => void;
@@ -46,13 +48,16 @@ declare global {
 interface TvYouTubePlayerProps {
   videoId: string;
   isPlaying: boolean;
-  volume: number; // 0..1 effective volume
+  volumePercent: number; // 0..100 effective volume (Master * YouTube)
+  shouldMute: boolean; // explicit user mute intent or effective volume === 0
   startSeconds: number;
   seekNonce?: number;
+  playGestureNonce?: number;
   interactive: boolean;
   onStatusChange: (status: YouTubePlayerStatus) => void;
   onError: (error: YouTubeErrorInfo | null) => void;
   onMetaLoaded?: (meta: YouTubeOEmbedMeta | null) => void;
+  onAutoplayMuted?: (mutedByBrowser: boolean) => void;
   onTryAnotherVideo: () => void;
   onPlayerHandle: (handle: YTPlayerHandle | null) => void;
   onUserPlaybackChange?: (playing: boolean, currentTime: number) => void;
@@ -104,16 +109,31 @@ function safeDestroy(player: YTPlayerHandle | null) {
   }
 }
 
+function applyYouTubeAudio(player: YTPlayerHandle, volumePercent: number, shouldMute: boolean): void {
+  const safeVol = Math.max(0, Math.min(100, Math.round(volumePercent)));
+  if (shouldMute || safeVol <= 0) {
+    player.setVolume(0);
+    player.mute();
+    return;
+  }
+  // Always unMute FIRST so YouTube accepts the volume level immediately after unmuting
+  player.unMute();
+  player.setVolume(safeVol);
+}
+
 export function TvYouTubePlayer({
   videoId,
   isPlaying,
-  volume,
+  volumePercent,
+  shouldMute,
   startSeconds,
   seekNonce,
+  playGestureNonce,
   interactive,
   onStatusChange,
   onError,
   onMetaLoaded,
+  onAutoplayMuted,
   onTryAnotherVideo,
   onPlayerHandle,
   onUserPlaybackChange,
@@ -124,6 +144,7 @@ export function TvYouTubePlayer({
   const blockedRef = useRef(false);
   const oembedAllowedRef = useRef<boolean | null>(null);
   const lastPlayerStateRef = useRef<number | null>(null);
+  const muteCheckTimerRef = useRef<number | null>(null);
 
   const [status, setStatus] = useState<YouTubePlayerStatus>('checking');
   const [errorInfo, setErrorInfo] = useState<YouTubeErrorInfo | null>(null);
@@ -136,6 +157,7 @@ export function TvYouTubePlayer({
     onStatusChange,
     onError,
     onMetaLoaded,
+    onAutoplayMuted,
     onPlayerHandle,
     onUserPlaybackChange,
   });
@@ -143,6 +165,7 @@ export function TvYouTubePlayer({
     onStatusChange,
     onError,
     onMetaLoaded,
+    onAutoplayMuted,
     onPlayerHandle,
     onUserPlaybackChange,
   };
@@ -160,11 +183,51 @@ export function TvYouTubePlayer({
     });
   }, [origin, videoId]);
 
-  const effectiveVol = Math.round(Math.max(0, Math.min(1, volume)) * 100);
+  const effectiveVol = Math.max(0, Math.min(100, Math.round(volumePercent)));
   const volRef = useRef(effectiveVol);
   volRef.current = effectiveVol;
+  const muteRef = useRef(shouldMute);
+  muteRef.current = shouldMute;
   const playRef = useRef(isPlaying);
   playRef.current = isPlaying;
+
+  const scheduleAutoplayMuteCheck = (player: YTPlayerHandle) => {
+    if (muteCheckTimerRef.current !== null) {
+      window.clearTimeout(muteCheckTimerRef.current);
+      muteCheckTimerRef.current = null;
+    }
+    if (muteRef.current || volRef.current <= 0) {
+      cbRef.current.onAutoplayMuted?.(false);
+      return;
+    }
+    muteCheckTimerRef.current = window.setTimeout(() => {
+      muteCheckTimerRef.current = null;
+      if (blockedRef.current || !readyRef.current || playerRef.current !== player) return;
+      if (muteRef.current || volRef.current <= 0) {
+        cbRef.current.onAutoplayMuted?.(false);
+        return;
+      }
+      try {
+        if (typeof player.isMuted === 'function' && player.isMuted()) {
+          // One clean attempt following unMute -> setVolume order
+          applyYouTubeAudio(player, volRef.current, false);
+          window.setTimeout(() => {
+            if (blockedRef.current || playerRef.current !== player) return;
+            try {
+              const stillMuted = typeof player.isMuted === 'function' && player.isMuted();
+              cbRef.current.onAutoplayMuted?.(stillMuted && !muteRef.current && volRef.current > 0);
+            } catch {
+              // ignore
+            }
+          }, 260);
+        } else {
+          cbRef.current.onAutoplayMuted?.(false);
+        }
+      } catch {
+        // ignore cross-origin API check failures
+      }
+    }, 360);
+  };
 
   // Step 1: Pre-check YouTube oEmbed metadata before mounting the iframe.
   // Owner-disabled embeds (401/403) and missing videos (404) stop immediately with zero iframe mount/reload.
@@ -177,6 +240,7 @@ export function TvYouTubePlayer({
     playerRef.current = null;
     cbRef.current.onPlayerHandle(null);
     cbRef.current.onMetaLoaded?.(null);
+    cbRef.current.onAutoplayMuted?.(false);
 
     if (!embedUrl) {
       const info = classifyYouTubeError(2, null);
@@ -310,11 +374,13 @@ export function TvYouTubePlayer({
             readyRef.current = true;
             cbRef.current.onPlayerHandle(e.target);
             try {
-              e.target.setVolume(volRef.current);
-              if (volRef.current === 0) e.target.mute();
-              else e.target.unMute();
-              if (playRef.current) e.target.playVideo();
-              else e.target.pauseVideo();
+              applyYouTubeAudio(e.target, volRef.current, muteRef.current);
+              if (playRef.current) {
+                e.target.playVideo();
+                scheduleAutoplayMuteCheck(e.target);
+              } else {
+                e.target.pauseVideo();
+              }
             } catch {
               // ignore autoplay restriction errors
             }
@@ -334,6 +400,14 @@ export function TvYouTubePlayer({
             if (ytState === 1) {
               setStatus('playing');
               cbRef.current.onStatusChange('playing');
+              try {
+                if (!muteRef.current && volRef.current > 0) {
+                  applyYouTubeAudio(e.target, volRef.current, false);
+                  scheduleAutoplayMuteCheck(e.target);
+                }
+              } catch {
+                // ignore
+              }
               if (!playRef.current) {
                 cbRef.current.onUserPlaybackChange?.(true, currentTime);
               }
@@ -373,26 +447,51 @@ export function TvYouTubePlayer({
     return () => {
       cancelled = true;
       clearLoadTimer();
+      if (muteCheckTimerRef.current !== null) {
+        window.clearTimeout(muteCheckTimerRef.current);
+        muteCheckTimerRef.current = null;
+      }
       readyRef.current = false;
       cbRef.current.onPlayerHandle(null);
       teardownHost();
     };
   }, [embedUrl, iframeAllowed, videoId]);
 
-  // Sync play/pause & volume changes into the active player (never touches blocked videos)
+  // Sync play/pause, volume & explicit mute state into the active player
   useEffect(() => {
     const p = playerRef.current;
     if (blockedRef.current || !p || !readyRef.current) return;
     try {
-      p.setVolume(effectiveVol);
-      if (effectiveVol === 0) p.mute();
-      else p.unMute();
-      if (isPlaying && lastPlayerStateRef.current !== 1) p.playVideo();
-      else if (!isPlaying && lastPlayerStateRef.current === 1) p.pauseVideo();
+      applyYouTubeAudio(p, effectiveVol, shouldMute);
+      if (isPlaying && lastPlayerStateRef.current !== 1) {
+        p.playVideo();
+        scheduleAutoplayMuteCheck(p);
+      } else if (!isPlaying && lastPlayerStateRef.current === 1) {
+        p.pauseVideo();
+      }
+      if (shouldMute || effectiveVol <= 0) {
+        cbRef.current.onAutoplayMuted?.(false);
+      }
     } catch {
       // ignore player state errors
     }
-  }, [effectiveVol, isPlaying]);
+  }, [effectiveVol, isPlaying, shouldMute]);
+
+  // Explicit user gesture from VANSPACE Play / Unmute controls
+  useEffect(() => {
+    if (!playGestureNonce || blockedRef.current) return;
+    const p = playerRef.current;
+    if (!p || !readyRef.current) return;
+    try {
+      applyYouTubeAudio(p, volRef.current, muteRef.current);
+      if (playRef.current) {
+        p.playVideo();
+        scheduleAutoplayMuteCheck(p);
+      }
+    } catch {
+      // ignore player state errors
+    }
+  }, [playGestureNonce]);
 
   // Explicit restart/seek trigger (never touches blocked videos)
   useEffect(() => {

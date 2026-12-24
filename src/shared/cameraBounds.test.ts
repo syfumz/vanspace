@@ -2,14 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CAMERA_COLLISION_RADIUS,
+  clampLookAngles,
   clampPitch,
   computeLookAngles,
+  DEFAULT_VIEW_TARGET,
   EYE_HEIGHT_STANDING,
+  FIXED_CAMERA_ANCHOR,
+  getSafePovState,
   isInsideVanBounds,
+  LOOK_PITCH_MAX,
+  LOOK_PITCH_MIN,
+  LOOK_YAW_OFFSET_LIMIT,
   PITCH_MAX,
   PITCH_MIN,
+  POV_MENU_ORDER,
+  POV_PRESETS,
   resolveCameraPosition,
+  shortestAngleDelta,
   stepFirstPersonMovement,
+  TV_FOCUS_TARGET,
   VAN_INTERIOR_BOUNDS,
 } from './cameraBounds';
 
@@ -73,4 +84,73 @@ test('clampPitch and computeLookAngles produce exact YXZ orientation', () => {
 
   const lookPosZ = computeLookAngles({ x: 0, y: 1.2, z: 0 }, { x: 0, y: 1.2, z: 1 });
   assert.ok(Math.abs(Math.abs(lookPosZ.yaw) - Math.PI) < 1e-6);
+});
+
+test('FIXED_CAMERA_ANCHOR stays safely inside cabin and clear of all furniture', () => {
+  assert.equal(isInsideVanBounds(FIXED_CAMERA_ANCHOR), true);
+  const resolved = resolveCameraPosition(FIXED_CAMERA_ANCHOR);
+  assert.ok(Math.abs(resolved.x - FIXED_CAMERA_ANCHOR.x) < 1e-4);
+  assert.ok(Math.abs(resolved.y - FIXED_CAMERA_ANCHOR.y) < 1e-4);
+  assert.ok(Math.abs(resolved.z - FIXED_CAMERA_ANCHOR.z) < 1e-4);
+});
+
+test('DEFAULT_VIEW_TARGET and TV_FOCUS_TARGET lie cleanly within Look-Only rotation bounds', () => {
+  const def = computeLookAngles(FIXED_CAMERA_ANCHOR, DEFAULT_VIEW_TARGET);
+  const tv = computeLookAngles(FIXED_CAMERA_ANCHOR, TV_FOCUS_TARGET);
+
+  const tvClamped = clampLookAngles(tv.yaw, tv.pitch, def.yaw);
+  assert.ok(Math.abs(shortestAngleDelta(tv.yaw, tvClamped.yaw)) < 1e-5);
+  assert.ok(Math.abs(tv.pitch - tvClamped.pitch) < 1e-5);
+
+  const extremeLeft = clampLookAngles(def.yaw + 3.0, 2.0, def.yaw);
+  assert.ok(Math.abs(shortestAngleDelta(def.yaw, extremeLeft.yaw) - LOOK_YAW_OFFSET_LIMIT) < 1e-5);
+  assert.equal(extremeLeft.pitch, LOOK_PITCH_MAX);
+
+  const extremeRight = clampLookAngles(def.yaw - 3.0, -2.0, def.yaw);
+  assert.ok(Math.abs(shortestAngleDelta(def.yaw, extremeRight.yaw) + LOOK_YAW_OFFSET_LIMIT) < 1e-5);
+  assert.equal(extremeRight.pitch, LOOK_PITCH_MIN);
+});
+
+test('all POV presets are collision-free inside van shell and occupy distinct coordinates', () => {
+  const ids = ['default', ...POV_MENU_ORDER] as const;
+  for (const id of ids) {
+    const preset = POV_PRESETS[id];
+    assert.equal(isInsideVanBounds(preset.position), true, `POV ${id} must lie inside van bounds`);
+    const resolved = resolveCameraPosition(preset.position);
+    assert.ok(
+      Math.hypot(
+        resolved.x - preset.position.x,
+        resolved.y - preset.position.y,
+        resolved.z - preset.position.z,
+      ) < 1e-4,
+      `POV ${id} collided with obstacle: raw=${JSON.stringify(preset.position)} resolved=${JSON.stringify(resolved)}`,
+    );
+  }
+
+  for (let i = 0; i < ids.length; i++) {
+    for (let j = i + 1; j < ids.length; j++) {
+      const a = POV_PRESETS[ids[i]].position;
+      const b = POV_PRESETS[ids[j]].position;
+      const dist = Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+      assert.ok(dist >= 0.35, `POV ${ids[i]} and ${ids[j]} should have distinct positions (dist=${dist})`);
+    }
+  }
+});
+
+test('Bed POV is lower with upward ceiling pitch limit and TV View faces Smart TV center', () => {
+  const bed = getSafePovState('bed');
+  const sofa = getSafePovState('sofa');
+  const seat = getSafePovState('seat');
+  const tv = getSafePovState('tv');
+
+  assert.ok(bed.position.y < sofa.position.y - 0.25);
+  assert.ok(bed.position.y < seat.position.y - 0.3);
+  assert.ok(bed.pitch > 0.2, 'Bed POV should angle gently upward when lying down');
+
+  const highLook = clampLookAngles(bed.yaw, 2.0, bed.centerYaw, bed.yawOffsetLimit, bed.pitchMin, bed.pitchMax);
+  assert.equal(highLook.pitch, bed.pitchMax);
+
+  const expectedTv = computeLookAngles(tv.position, TV_FOCUS_TARGET);
+  assert.ok(Math.abs(shortestAngleDelta(tv.yaw, expectedTv.yaw)) < 1e-4);
+  assert.ok(Math.abs(tv.pitch - expectedTv.pitch) < 1e-4);
 });

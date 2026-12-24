@@ -2,23 +2,25 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import type {
-  CameraPreset,
+  EnvironmentPreset,
   InteractiveTarget,
   PlayerState,
   QualityPreset,
+  RainPreset,
   RoomState,
 } from '../shared/types';
 import { buildVanScene, type VanSceneController } from '../three/buildVanScene';
 import { buildCharacter, type CharacterRig } from '../three/buildCharacter';
 import { computeQuadMatrix3d } from '../shared/homography';
 import {
-  clampPitch,
+  clampLookAngles,
   computeLookAngles,
-  EYE_HEIGHT_SEATED,
-  EYE_HEIGHT_STANDING,
+  getSafePovState,
   normalizeYaw,
   resolveCameraPosition,
-  stepFirstPersonMovement,
+  shortestAngleDelta,
+  type PovPresetId,
+  type Vec3,
 } from '../shared/cameraBounds';
 import {
   applyHomography,
@@ -31,34 +33,38 @@ import {
 export const TV_OVERLAY_WIDTH = 640;
 export const TV_OVERLAY_HEIGHT = 360;
 
+export interface ViewTrigger {
+  target: PovPresetId;
+  nonce: number;
+}
+
 export interface VanViewportProps {
   room: RoomState | null;
   players: PlayerState[];
   youId: string;
-  cameraPreset: CameraPreset;
+  viewTrigger: ViewTrigger;
+  activePov: PovPresetId;
+  isFocusTv: boolean;
   isTitleMode: boolean;
   isSeated: boolean;
   hudHidden: boolean;
   quality: QualityPreset;
+  environmentPreset: EnvironmentPreset;
+  rainPreset: RainPreset;
   cameraSensitivity: number;
   showPlayerLabels: boolean;
   screenVideoEl: HTMLVideoElement | null;
   mediaImageEl: HTMLImageElement | null;
   tvOverlayRef?: React.RefObject<HTMLDivElement | null>;
+  onThunder?: (delayMs: number) => void;
+  onManualLook?: () => void;
   onInteract: (target: InteractiveTarget, uv?: { x: number; y: number }) => void;
   onWipeWindow: (uv: { x: number; y: number }) => void;
 }
 
-const CAMERA_PRESETS: Record<CameraPreset, { pos: [number, number, number]; target: [number, number, number] }> = {
-  lounge: { pos: [1.5, 1.38, 0.72], target: [-0.35, 0.92, -0.35] },
-  window: { pos: [0.35, 1.24, 0.42], target: [-0.08, 1.15, -1.2] },
-  cinema: { pos: [-0.12, 1.24, -0.34], target: [-0.18, 1.24, 1.13] },
-  orbit: { pos: [1.38, 1.38, 0.76], target: [-0.18, 0.96, -0.02] },
-  overview: { pos: [1.72, 1.62, 0.82], target: [-0.55, 0.78, -0.18] },
-};
+const DEFAULT_POV = getSafePovState('default');
 
 const _projVec = new THREE.Vector3();
-const _targetPos = new THREE.Vector3();
 const _occBox = new THREE.Box3();
 const _occCorner = new THREE.Vector3();
 const _occCamSpace = new THREE.Vector3();
@@ -104,39 +110,47 @@ export function VanViewport(props: VanViewportProps) {
   const propsRef = useRef(props);
   propsRef.current = props;
 
-  // Virtual mobile joystick vector (ref to avoid 60Hz React re-renders)
-  const joystickRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-  const joyKnobRef = useRef<HTMLDivElement>(null);
-  const joyBaseRef = useRef<HTMLDivElement>(null);
-  const joyPointerIdRef = useRef<number | null>(null);
-
   const [hoveredLabel, setHoveredLabel] = useState<{ text: string; x: number; y: number } | null>(null);
   const [aimPrompt, setAimPrompt] = useState<string | null>(null);
   const [playerLabels, setPlayerLabels] = useState<LabelPos[]>([]);
   const [webglFailed, setWebglFailed] = useState(false);
 
-  // Smooth camera preset transitions
-  const activePresetRef = useRef<{ preset: CameraPreset; dirty: boolean }>({
-    preset: props.cameraPreset,
-    dirty: false,
-  });
-  const seatedTransitionRef = useRef<{ wasSeated: boolean; targetY: number | null }>({
-    wasSeated: props.isSeated,
-    targetY: null,
+  // Decoupled POV camera transition state (smoothly moves position + rotation; never teleports!)
+  const povTransitionRef = useRef<{
+    target: PovPresetId;
+    nonce: number;
+    pending: boolean;
+    active: boolean;
+    startMs: number;
+    durationMs: number;
+    startPos: Vec3;
+    startYaw: number;
+    startPitch: number;
+    goal: ReturnType<typeof getSafePovState>;
+  }>({
+    target: props.viewTrigger.target,
+    nonce: props.viewTrigger.nonce,
+    pending: false,
+    active: false,
+    startMs: 0,
+    durationMs: 820,
+    startPos: { ...DEFAULT_POV.position },
+    startYaw: DEFAULT_POV.yaw,
+    startPitch: DEFAULT_POV.pitch,
+    goal: DEFAULT_POV,
   });
 
   useEffect(() => {
-    if (activePresetRef.current.preset !== props.cameraPreset) {
-      activePresetRef.current = { preset: props.cameraPreset, dirty: true };
+    if (povTransitionRef.current.nonce !== props.viewTrigger.nonce) {
+      // Safely cancel any in-progress transition and queue the newest POV target
+      const goal = getSafePovState(props.viewTrigger.target);
+      povTransitionRef.current.target = props.viewTrigger.target;
+      povTransitionRef.current.nonce = props.viewTrigger.nonce;
+      povTransitionRef.current.goal = goal;
+      povTransitionRef.current.pending = true;
+      povTransitionRef.current.active = true;
     }
-  }, [props.cameraPreset]);
-
-  useEffect(() => {
-    if (seatedTransitionRef.current.wasSeated !== props.isSeated) {
-      seatedTransitionRef.current.wasSeated = props.isSeated;
-      seatedTransitionRef.current.targetY = props.isSeated ? EYE_HEIGHT_SEATED : EYE_HEIGHT_STANDING;
-    }
-  }, [props.isSeated]);
+  }, [props.viewTrigger.nonce, props.viewTrigger.target]);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -162,6 +176,7 @@ export function VanViewport(props: VanViewportProps) {
 
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
     const vanCtrl: VanSceneController = buildVanScene(maxAniso, isSoftwareGl);
+    vanCtrl.setThunderHandler((delayMs) => propsRef.current.onThunder?.(delayMs));
 
     const applyQuality = (q: QualityPreset) => {
       vanCtrl.setQuality(q);
@@ -197,23 +212,17 @@ export function VanViewport(props: VanViewportProps) {
     );
     camera.rotation.order = 'YXZ';
 
-    // Initialize First-Person pose strictly inside van interior bounds
-    const startPreset = CAMERA_PRESETS.lounge;
-    const clampedStart = resolveCameraPosition({
-      x: startPreset.pos[0],
-      y: startPreset.pos[1],
-      z: startPreset.pos[2],
-    });
-    const initAngles = computeLookAngles(clampedStart, {
-      x: startPreset.target[0],
-      y: startPreset.target[1],
-      z: startPreset.target[2],
-    });
-    camera.position.set(clampedStart.x, clampedStart.y, clampedStart.z);
-    let camYaw = initAngles.yaw;
-    let camPitch = initAngles.pitch;
-    let targetYaw = initAngles.yaw;
-    let targetPitch = initAngles.pitch;
+    // Active First-Person POV anchor & look-bounds state (decoupled from look-around controls)
+    const activeAnchor: Vec3 = { ...DEFAULT_POV.position };
+    let currentCenterYaw = DEFAULT_POV.centerYaw;
+    let currentYawLimit = DEFAULT_POV.yawOffsetLimit;
+    let currentPitchMin = DEFAULT_POV.pitchMin;
+    let currentPitchMax = DEFAULT_POV.pitchMax;
+    camera.position.set(activeAnchor.x, activeAnchor.y, activeAnchor.z);
+    let camYaw = DEFAULT_POV.yaw;
+    let camPitch = DEFAULT_POV.pitch;
+    let targetYaw = DEFAULT_POV.yaw;
+    let targetPitch = DEFAULT_POV.pitch;
     camera.rotation.set(camPitch, camYaw, 0, 'YXZ');
 
     // Mandatory studio environment map for realistic PBR reflections
@@ -248,8 +257,6 @@ export function VanViewport(props: VanViewportProps) {
     let lastMaskState = 'none';
     let lastMaskBuildAt = 0;
 
-    // Keyboard movement state (WASD / Arrow keys)
-    const keysDown = new Set<string>();
     const isEditableTarget = (el: EventTarget | null) => {
       const tag = (el as HTMLElement | null)?.tagName;
       return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
@@ -275,34 +282,19 @@ export function VanViewport(props: VanViewportProps) {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (propsRef.current.isTitleMode || isEditableTarget(e.target)) return;
-      const code = e.code;
-      if (code === 'KeyW' || code === 'KeyA' || code === 'KeyS' || code === 'KeyD' ||
-          code === 'ArrowUp' || code === 'ArrowDown' || code === 'ArrowLeft' || code === 'ArrowRight') {
-        keysDown.add(code);
-        activePresetRef.current.dirty = false;
-        seatedTransitionRef.current.targetY = null;
-      } else if (code === 'KeyE') {
-        // Trigger interaction with whatever interactive prop the camera is aiming at
+      if (e.code === 'KeyE') {
         if (currentAimHit) {
           propsRef.current.onInteract(currentAimHit.tag, currentAimHit.uv);
         } else {
           raycaster.setFromCamera(_centerRay, camera);
           const hits = raycaster.intersectObjects(vanCtrl.interactables, false);
-          if (hits.length > 0 && hits[0].distance <= 3.2) {
+          if (hits.length > 0 && hits[0].distance <= 3.6) {
             const tag = hits[0].object.userData.interactive as InteractiveTarget;
             const uv = hits[0].uv ? { x: hits[0].uv.x, y: hits[0].uv.y } : undefined;
             propsRef.current.onInteract(tag, uv);
           }
         }
       }
-    };
-
-    const onKeyUp = (e: KeyboardEvent) => {
-      keysDown.delete(e.code);
-    };
-
-    const onWindowBlur = () => {
-      keysDown.clear();
     };
 
     const onPointerDown = (e: PointerEvent) => {
@@ -366,17 +358,27 @@ export function VanViewport(props: VanViewportProps) {
         return;
       }
 
-      // First-person look drag (works cleanly on mouse drag & mobile swipe)
+      // First-person look drag (paused cleanly during POV travel; resumes automatically upon arrival!)
       if (activeLookPointerId === e.pointerId) {
         const dx = e.clientX - lastLookPos.x;
         const dy = e.clientY - lastLookPos.y;
         lastLookPos = { x: e.clientX, y: e.clientY };
+        if (povTransitionRef.current.active) {
+          return;
+        }
         if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
-          activePresetRef.current.dirty = false;
           setHoveredLabel(null);
-          const sens = 0.0042 * propsRef.current.cameraSensitivity * (e.pointerType === 'touch' ? 1.25 : 1);
-          targetYaw = normalizeYaw(targetYaw - dx * sens);
-          targetPitch = clampPitch(targetPitch - dy * sens);
+          const sens = 0.0042 * propsRef.current.cameraSensitivity * (e.pointerType === 'touch' ? 1.28 : 1);
+          const next = clampLookAngles(
+            targetYaw - dx * sens,
+            targetPitch - dy * sens,
+            currentCenterYaw,
+            currentYawLimit,
+            currentPitchMin,
+            currentPitchMax,
+          );
+          targetYaw = next.yaw;
+          targetPitch = next.pitch;
         }
         canvas.style.cursor = 'grabbing';
         return;
@@ -421,31 +423,11 @@ export function VanViewport(props: VanViewportProps) {
       }
     };
 
-    // Subtle wheel forward/backward step inside cabin (always clamped to interior bounds!)
-    const onWheel = (e: WheelEvent) => {
-      if (propsRef.current.isTitleMode) return;
-      if (e.ctrlKey) return;
-      activePresetRef.current.dirty = false;
-      const dir = e.deltaY > 0 ? -1 : 1;
-      const next = stepFirstPersonMovement(
-        { x: camera.position.x, y: camera.position.y, z: camera.position.z },
-        camYaw,
-        dir,
-        0,
-        0.14,
-        1,
-      );
-      camera.position.set(next.x, next.y, next.z);
-    };
-
     window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', onWindowBlur);
     canvas.addEventListener('pointerdown', onPointerDown);
     canvas.addEventListener('pointermove', onPointerMove);
     canvas.addEventListener('pointerup', onPointerUp);
     canvas.addEventListener('pointercancel', onPointerUp);
-    canvas.addEventListener('wheel', onWheel, { passive: true });
 
     // ResizeObserver for crisp full-bleed responsive rendering
     const resize = () => {
@@ -464,8 +446,12 @@ export function VanViewport(props: VanViewportProps) {
     let elapsed = 0;
     let lastLabelSync = 0;
     let lastAttrSync = 0;
+    let fpsFrameCount = 0;
+    let fpsWindowStart = performance.now();
+    let smoothedFps = 0;
     let lastQuality = propsRef.current.quality;
     let lastSceneStateSig = '';
+    let wasTitleMode = propsRef.current.isTitleMode;
 
     function afterDraw(cb: () => void) {
       if (disposed) return;
@@ -502,10 +488,12 @@ export function VanViewport(props: VanViewportProps) {
 
       // Sync room scene state
       if (p.room) {
-        const sig = `${p.room.timeOfDay}|${p.room.lamp.isOn}|${p.room.lamp.intensity}|${p.room.lamp.warmth}|${p.room.radio.isPlaying}|${p.room.radio.stationIndex}|${p.room.window.fogLevel}|${p.room.window.rainIntensity}|${p.room.window.curtainOpen}|${p.room.window.wipeSeed}|${p.room.window.clearedPatches.length}|${p.room.table.lanternOn}|${p.room.table.mugSteam}|${p.room.tv.mode}|${p.room.tv.videoId}|${p.room.tv.isPlaying}|${p.room.tv.volume}|${p.room.tv.activeMediaId}|${p.room.tv.activeMediaPage}|${p.screenVideoEl?.readyState ?? 0}|${p.mediaImageEl?.src ?? ''}`;
+        const sig = `${p.environmentPreset}|${p.rainPreset}|${p.room.timeOfDay}|${p.room.lamp.isOn}|${p.room.lamp.intensity}|${p.room.lamp.warmth}|${p.room.radio.isPlaying}|${p.room.radio.stationIndex}|${p.room.window.fogLevel}|${p.room.window.rainIntensity}|${p.room.window.curtainOpen}|${p.room.window.wipeSeed}|${p.room.window.clearedPatches.length}|${p.room.table.lanternOn}|${p.room.table.mugSteam}|${p.room.tv.mode}|${p.room.tv.videoId}|${p.room.tv.isPlaying}|${p.room.tv.volume}|${p.room.tv.activeMediaId}|${p.room.tv.activeMediaPage}|${p.screenVideoEl?.readyState ?? 0}|${p.mediaImageEl?.src ?? ''}`;
         if (sig !== lastSceneStateSig) {
           lastSceneStateSig = sig;
           vanCtrl.updateState({
+            environmentPreset: p.environmentPreset,
+            rainPreset: p.rainPreset,
             timeOfDay: p.room.timeOfDay,
             lamp: p.room.lamp,
             radio: p.room.radio,
@@ -725,6 +713,7 @@ export function VanViewport(props: VanViewportProps) {
       syncPlayersAndScene();
 
       if (p.isTitleMode) {
+        wasTitleMode = true;
         // Gentle cinematic interior sway on the Title Screen (strictly inside bounds)
         const sway = resolveCameraPosition({
           x: 1.42 + Math.sin(elapsed * 0.22) * 0.14,
@@ -739,80 +728,99 @@ export function VanViewport(props: VanViewportProps) {
         targetPitch = look.pitch;
         camera.rotation.set(camPitch, camYaw, 0, 'YXZ');
       } else {
-        // Smooth preset glide when triggered by HUD buttons
-        if (activePresetRef.current.dirty) {
-          setHoveredLabel(null);
-          const preset = CAMERA_PRESETS[activePresetRef.current.preset];
-          const clampedGoal = resolveCameraPosition({
-            x: preset.pos[0],
-            y: preset.pos[1],
-            z: preset.pos[2],
-          });
-          const goalLook = computeLookAngles(clampedGoal, {
-            x: preset.target[0],
-            y: preset.target[1],
-            z: preset.target[2],
-          });
-          _targetPos.set(clampedGoal.x, clampedGoal.y, clampedGoal.z);
-          const k = 1 - Math.exp(-7.5 * dt);
-          camera.position.lerp(_targetPos, k);
-
-          let dYaw = normalizeYaw(goalLook.yaw - targetYaw);
-          targetYaw = normalizeYaw(targetYaw + dYaw * k);
-          targetPitch = clampPitch(targetPitch + (goalLook.pitch - targetPitch) * k);
-
-          if (camera.position.distanceTo(_targetPos) < 0.025 && Math.abs(dYaw) < 0.025 && Math.abs(goalLook.pitch - targetPitch) < 0.025) {
-            activePresetRef.current.dirty = false;
-          }
-        } else {
-          // Live First-Person WASD / Arrow / Mobile Virtual Joystick movement
-          let fwd = joystickRef.current.y;
-          let strafe = joystickRef.current.x;
-          if (keysDown.has('KeyW') || keysDown.has('ArrowUp')) fwd += 1;
-          if (keysDown.has('KeyS') || keysDown.has('ArrowDown')) fwd -= 1;
-          if (keysDown.has('KeyD') || keysDown.has('ArrowRight')) strafe += 1;
-          if (keysDown.has('KeyA') || keysDown.has('ArrowLeft')) strafe -= 1;
-
-          if (Math.abs(fwd) > 0.01 || Math.abs(strafe) > 0.01) {
-            const moved = stepFirstPersonMovement(
-              { x: camera.position.x, y: camera.position.y, z: camera.position.z },
-              camYaw,
-              fwd,
-              strafe,
-              1.65,
-              dt,
-            );
-            camera.position.set(moved.x, moved.y, moved.z);
-          }
-
-          // Smooth sit/stand eye height transition
-          if (seatedTransitionRef.current.targetY !== null) {
-            const kY = 1 - Math.exp(-6.5 * dt);
-            const nextY = camera.position.y + (seatedTransitionRef.current.targetY - camera.position.y) * kY;
-            camera.position.y = nextY;
-            if (Math.abs(seatedTransitionRef.current.targetY - nextY) < 0.01) {
-              seatedTransitionRef.current.targetY = null;
-            }
-          }
+        if (wasTitleMode) {
+          wasTitleMode = false;
+          activeAnchor.x = DEFAULT_POV.position.x;
+          activeAnchor.y = DEFAULT_POV.position.y;
+          activeAnchor.z = DEFAULT_POV.position.z;
+          currentCenterYaw = DEFAULT_POV.centerYaw;
+          currentYawLimit = DEFAULT_POV.yawOffsetLimit;
+          currentPitchMin = DEFAULT_POV.pitchMin;
+          currentPitchMax = DEFAULT_POV.pitchMax;
+          camYaw = DEFAULT_POV.yaw;
+          camPitch = DEFAULT_POV.pitch;
+          targetYaw = DEFAULT_POV.yaw;
+          targetPitch = DEFAULT_POV.pitch;
+          povTransitionRef.current.active = false;
+          povTransitionRef.current.pending = false;
         }
 
-        // Smoothly damp look yaw/pitch
-        const lookDamp = isSoftwareGl ? 1 : 1 - Math.exp(-16 * dt);
-        const yawDiff = normalizeYaw(targetYaw - camYaw);
-        camYaw = normalizeYaw(camYaw + yawDiff * lookDamp);
-        camPitch = clampPitch(camPitch + (targetPitch - camPitch) * lookDamp);
-        camera.rotation.set(camPitch, camYaw, 0, 'YXZ');
+        // Smooth decoupled POV position + angle transition with cubic ease-in-out & collision safety
+        const tr = povTransitionRef.current;
+        if (tr.pending) {
+          tr.pending = false;
+          tr.startMs = now;
+          tr.startPos = { x: activeAnchor.x, y: activeAnchor.y, z: activeAnchor.z };
+          tr.startYaw = camYaw;
+          tr.startPitch = camPitch;
+          const dist = Math.hypot(
+            tr.goal.position.x - tr.startPos.x,
+            tr.goal.position.y - tr.startPos.y,
+            tr.goal.position.z - tr.startPos.z,
+          );
+          // Calm duration proportional to travel distance (never snaps or spins dizzyingly)
+          tr.durationMs = Math.round(Math.max(580, Math.min(980, 560 + dist * 220)));
+        }
 
-        // Final hard sphere-vs-hull & obstacle boundary enforcement every frame (zero wall clipping!)
-        const finalSafe = resolveCameraPosition({
-          x: camera.position.x,
-          y: camera.position.y,
-          z: camera.position.z,
-        });
-        camera.position.set(finalSafe.x, finalSafe.y, finalSafe.z);
+        if (tr.active) {
+          setHoveredLabel(null);
+          const rawT = Math.min(1, Math.max(0, (now - tr.startMs) / Math.max(1, tr.durationMs)));
+          const ease = rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
+
+          // Subtle upward clearance arc when crossing cabin width so path clears coffee table cleanly
+          const spanXZ = Math.hypot(tr.goal.position.x - tr.startPos.x, tr.goal.position.z - tr.startPos.z);
+          const arcLift = Math.sin(rawT * Math.PI) * Math.min(0.14, spanXZ * 0.08);
+          const safeStep = resolveCameraPosition({
+            x: tr.startPos.x + (tr.goal.position.x - tr.startPos.x) * ease,
+            y: tr.startPos.y + (tr.goal.position.y - tr.startPos.y) * ease + arcLift,
+            z: tr.startPos.z + (tr.goal.position.z - tr.startPos.z) * ease,
+          });
+          activeAnchor.x = safeStep.x;
+          activeAnchor.y = safeStep.y;
+          activeAnchor.z = safeStep.z;
+
+          const yawDelta = shortestAngleDelta(tr.startYaw, tr.goal.yaw);
+          camYaw = normalizeYaw(tr.startYaw + yawDelta * ease);
+          camPitch = tr.startPitch + (tr.goal.pitch - tr.startPitch) * ease;
+          targetYaw = camYaw;
+          targetPitch = camPitch;
+
+          if (rawT >= 1) {
+            tr.active = false;
+            activeAnchor.x = tr.goal.position.x;
+            activeAnchor.y = tr.goal.position.y;
+            activeAnchor.z = tr.goal.position.z;
+            currentCenterYaw = tr.goal.centerYaw;
+            currentYawLimit = tr.goal.yawOffsetLimit;
+            currentPitchMin = tr.goal.pitchMin;
+            currentPitchMax = tr.goal.pitchMax;
+            camYaw = tr.goal.yaw;
+            camPitch = tr.goal.pitch;
+            targetYaw = tr.goal.yaw;
+            targetPitch = tr.goal.pitch;
+          }
+        } else {
+          // Smoothly damp look yaw/pitch within the active POV's safe interior limits
+          const lookDamp = isSoftwareGl ? 1 : 1 - Math.exp(-14 * dt);
+          const yawDiff = shortestAngleDelta(camYaw, targetYaw);
+          const nextClamped = clampLookAngles(
+            camYaw + yawDiff * lookDamp,
+            camPitch + (targetPitch - camPitch) * lookDamp,
+            currentCenterYaw,
+            currentYawLimit,
+            currentPitchMin,
+            currentPitchMax,
+          );
+          camYaw = nextClamped.yaw;
+          camPitch = nextClamped.pitch;
+        }
+
+        // Camera strictly stays on the resolved safe anchor (never leaves van or enters furniture)
+        camera.position.set(activeAnchor.x, activeAnchor.y, activeAnchor.z);
+        camera.rotation.set(camPitch, camYaw, 0, 'YXZ');
       }
 
-      // Smoothly move & animate all characters (hide own rig only if camera sits inside its head)
+      // Smoothly move & animate characters (hide own rig in First-Person playing mode)
       const posDamp = 1 - Math.exp(-7.5 * dt);
       for (const [id, entry] of charRigs.entries()) {
         entry.rig.root.position.x += (entry.targetX - entry.rig.root.position.x) * posDamp;
@@ -825,13 +833,7 @@ export function VanViewport(props: VanViewportProps) {
         entry.rig.root.rotation.y += diff * posDamp;
 
         entry.rig.updateAnimation(entry.action, elapsed, dt);
-
-        if (id === p.youId && !p.isTitleMode) {
-          const dHead = camera.position.distanceTo(entry.rig.headAnchor);
-          entry.rig.root.visible = dHead > 0.42;
-        } else {
-          entry.rig.root.visible = true;
-        }
+        entry.rig.root.visible = !(id === p.youId && !p.isTitleMode);
       }
 
       vanCtrl.updateFrame(dt, elapsed);
@@ -873,12 +875,30 @@ export function VanViewport(props: VanViewportProps) {
         }
       }
 
+      // Track smoothed FPS over 1s windows
+      fpsFrameCount += 1;
+      const fpsElapsed = now - fpsWindowStart;
+      if (fpsElapsed >= 1000) {
+        smoothedFps = Math.round((fpsFrameCount * 1000) / fpsElapsed);
+        fpsFrameCount = 0;
+        fpsWindowStart = now;
+      }
+
       // Throttled world coords attribute for automated interior-boundary verification
       if (rootRef.current && now - lastAttrSync > 220) {
         lastAttrSync = now;
         rootRef.current.dataset.cameraPos = `${camera.position.x.toFixed(3)},${camera.position.y.toFixed(3)},${camera.position.z.toFixed(3)}`;
         rootRef.current.dataset.cameraYaw = camYaw.toFixed(3);
         rootRef.current.dataset.cameraPitch = camPitch.toFixed(3);
+        rootRef.current.dataset.focusTv = p.isFocusTv ? 'true' : 'false';
+        rootRef.current.dataset.pov = p.activePov;
+        rootRef.current.dataset.povTransitioning = povTransitionRef.current.active ? 'true' : 'false';
+        rootRef.current.dataset.environment = p.environmentPreset;
+        rootRef.current.dataset.rainPreset = p.rainPreset;
+        rootRef.current.dataset.softwareGl = isSoftwareGl ? 'true' : 'false';
+        if (smoothedFps > 0) {
+          rootRef.current.dataset.fps = String(smoothedFps);
+        }
       }
 
       // Throttle React world-to-screen label projection to ~12 Hz
@@ -928,18 +948,16 @@ export function VanViewport(props: VanViewportProps) {
       clearTimeout(frameId);
       ro.disconnect();
       window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-      window.removeEventListener('blur', onWindowBlur);
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
       canvas.removeEventListener('pointercancel', onPointerUp);
-      canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('webglcontextlost', onContextLost);
       for (const entry of charRigs.values()) {
         entry.rig.dispose();
       }
       charRigs.clear();
+      vanCtrl.setThunderHandler(null);
       vanCtrl.dispose();
       renderer.dispose();
       if (canvas.parentElement === mount) {
@@ -947,37 +965,6 @@ export function VanViewport(props: VanViewportProps) {
       }
     };
   }, []);
-
-  // Mobile Virtual Joystick handlers (zero re-renders during drag)
-  const updateJoystick = (clientX: number, clientY: number) => {
-    const base = joyBaseRef.current;
-    const knob = joyKnobRef.current;
-    if (!base || !knob) return;
-    const rect = base.getBoundingClientRect();
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 2;
-    const maxR = rect.width * 0.34;
-    let dx = clientX - cx;
-    let dy = clientY - cy;
-    const dist = Math.hypot(dx, dy);
-    if (dist > maxR) {
-      dx = (dx / dist) * maxR;
-      dy = (dy / dist) * maxR;
-    }
-    knob.style.transform = `translate(${dx}px, ${dy}px)`;
-    joystickRef.current.x = dx / maxR;
-    joystickRef.current.y = -dy / maxR;
-    activePresetRef.current.dirty = false;
-  };
-
-  const resetJoystick = () => {
-    joyPointerIdRef.current = null;
-    joystickRef.current.x = 0;
-    joystickRef.current.y = 0;
-    if (joyKnobRef.current) {
-      joyKnobRef.current.style.transform = 'translate(0px, 0px)';
-    }
-  };
 
   if (webglFailed) {
     return (
@@ -1035,53 +1022,6 @@ export function VanViewport(props: VanViewportProps) {
           }}
         >
           {aimPrompt}
-        </div>
-      )}
-
-      {/* Mobile virtual thumbstick for smooth interior walking (hidden on desktop mouse screens) */}
-      {!props.isTitleMode && !props.hudHidden && (
-        <div
-          ref={joyBaseRef}
-          aria-label="Move joystick"
-          data-testid="mobile-joystick"
-          className="hidden [@media(pointer:coarse)]:flex [@media(max-width:639px)]:flex fixed bottom-20 left-4 z-25 w-20 h-20 rounded-full items-center justify-center touch-none select-none"
-          style={{
-            backgroundColor: 'rgba(22, 17, 14, 0.52)',
-            border: '1px solid rgba(246, 240, 232, 0.22)',
-            left: 'max(1rem, env(safe-area-inset-left))',
-            bottom: 'max(5rem, calc(env(safe-area-inset-bottom) + 4.5rem))',
-          }}
-          onPointerDown={(e) => {
-            e.stopPropagation();
-            joyPointerIdRef.current = e.pointerId;
-            try {
-              e.currentTarget.setPointerCapture(e.pointerId);
-            } catch {
-              // ignore
-            }
-            updateJoystick(e.clientX, e.clientY);
-          }}
-          onPointerMove={(e) => {
-            if (joyPointerIdRef.current !== e.pointerId) return;
-            e.stopPropagation();
-            updateJoystick(e.clientX, e.clientY);
-          }}
-          onPointerUp={(e) => {
-            if (joyPointerIdRef.current === e.pointerId) {
-              e.stopPropagation();
-              resetJoystick();
-            }
-          }}
-          onPointerCancel={resetJoystick}
-        >
-          <div
-            ref={joyKnobRef}
-            className="w-8 h-8 rounded-full pointer-events-none"
-            style={{
-              backgroundColor: 'rgba(232, 164, 104, 0.82)',
-              border: '1.5px solid rgba(20, 16, 14, 0.8)',
-            }}
-          />
         </div>
       )}
 

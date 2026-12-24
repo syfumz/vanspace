@@ -1,16 +1,40 @@
-import { CloudRain, Lamp, Moon, Pause, Play, Radio, Sun, Sunrise, X } from 'lucide-react';
-import type { LampState, RadioState, TableState, TimeOfDay, WindowState } from '../shared/types';
+import { Building2, CloudRain, Lamp, Moon, Mountain, Pause, Play, Radio, Sun, Sunrise, Trees, Volume2, VolumeX, Waves, Wheat, X } from 'lucide-react';
+import type {
+  AudioSettings,
+  EnvironmentPreset,
+  LampState,
+  RadioState,
+  RainPreset,
+  TableState,
+  TimeOfDay,
+  WindowState,
+} from '../shared/types';
+import { ENVIRONMENT_OPTIONS, RAIN_PRESETS } from '../shared/environment';
 import { RADIO_STATIONS } from '../shared/validation';
 
+const ENV_ICONS: Record<EnvironmentPreset, typeof Mountain> = {
+  mountain: Mountain,
+  lakeside: Waves,
+  countryside: Wheat,
+  forest: Trees,
+  city: Building2,
+};
+
 interface AtmospherePanelProps {
+  environmentPreset: EnvironmentPreset;
+  rainPreset: RainPreset;
   timeOfDay: TimeOfDay;
   lamp: LampState;
   radio: RadioState;
   windowState: WindowState;
   table: TableState;
+  audioSettings: AudioSettings;
   canControlRadio: boolean;
   canControlAtmosphere: boolean;
   onClose: () => void;
+  onChangeAudio: (patch: Partial<AudioSettings>) => void;
+  onChangeEnvironment: (env: EnvironmentPreset) => void;
+  onChangeRainPreset: (preset: RainPreset) => void;
   onUpdateTime: (t: TimeOfDay) => void;
   onUpdateLamp: (patch: Partial<LampState>) => void;
   onUpdateRadio: (patch: Partial<RadioState>) => void;
@@ -19,14 +43,20 @@ interface AtmospherePanelProps {
 }
 
 export function AtmospherePanel({
+  environmentPreset,
+  rainPreset,
   timeOfDay,
   lamp,
   radio,
   windowState,
   table,
+  audioSettings,
   canControlRadio,
   canControlAtmosphere,
   onClose,
+  onChangeAudio,
+  onChangeEnvironment,
+  onChangeRainPreset,
   onUpdateTime,
   onUpdateLamp,
   onUpdateRadio,
@@ -86,17 +116,72 @@ export function AtmospherePanel({
               </button>
             ))}
           </div>
-          <div className="flex items-center gap-3">
-            <span className="text-xs text-[#9c8c7c] w-16">Volume</span>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              aria-label={audioSettings.radioMuted ? 'Unmute radio' : 'Mute radio'}
+              onClick={() => onChangeAudio({ radioMuted: !audioSettings.radioMuted })}
+              className="text-[#cbbdad] hover:text-[#f6f0e8] cursor-pointer"
+            >
+              {audioSettings.radioMuted || audioSettings.radio <= 0 ? (
+                <VolumeX className="w-4 h-4 text-[#f28b75]" />
+              ) : (
+                <Volume2 className="w-4 h-4" />
+              )}
+            </button>
             <input
               type="range"
               min={0}
               max={1}
-              step={0.05}
-              value={radio.volume}
-              onChange={(e) => onUpdateRadio({ volume: Number(e.target.value) })}
+              step={0.01}
+              value={audioSettings.radio}
+              aria-label="Radio volume"
+              onChange={(e) => {
+                const nextVal = Number(e.target.value);
+                const patch: Partial<AudioSettings> = { radio: nextVal };
+                if (nextVal > 0 && audioSettings.radioMuted) patch.radioMuted = false;
+                onChangeAudio(patch);
+              }}
               className="van-slider"
             />
+            <span className="text-[11px] font-mono tabular-nums text-[#9c8c7c] w-10 text-right">
+              {audioSettings.radioMuted ? 'MUTE' : `${Math.round(audioSettings.radio * 100)}%`}
+            </span>
+          </div>
+        </section>
+
+        {/* Environment (Outdoor Scenery) */}
+        <section className="pt-3 border-t border-[#f6f0e8]/10 flex flex-col gap-2">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-[#e8a468] flex items-center gap-1.5">
+              <Mountain className="w-3.5 h-3.5" /> Environment
+            </span>
+            <span className="text-[10px] text-[#9c8c7c]">
+              {ENVIRONMENT_OPTIONS.find((e) => e.id === environmentPreset)?.label}
+            </span>
+          </div>
+          <div className="grid grid-cols-5 gap-1.5">
+            {ENVIRONMENT_OPTIONS.map((env) => {
+              const Icon = ENV_ICONS[env.id];
+              const active = environmentPreset === env.id;
+              return (
+                <button
+                  key={env.id}
+                  type="button"
+                  data-testid={`env-btn-${env.id}`}
+                  onClick={() => onChangeEnvironment(env.id)}
+                  title={env.description}
+                  className={`min-h-[50px] px-1 py-1.5 rounded-lg border flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-[#2c221b] border-[#d98a4e]/75 text-[#f6f0e8]'
+                      : 'bg-[#211b17] border-[#f6f0e8]/8 text-[#a89886] hover:text-[#f6f0e8]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="text-[10px] font-medium leading-tight text-center">{env.shortLabel}</span>
+                </button>
+              );
+            })}
           </div>
         </section>
 
@@ -173,14 +258,50 @@ export function AtmospherePanel({
             <span className="text-xs font-medium text-[#cbbdad] flex items-center gap-1.5">
               <CloudRain className="w-3.5 h-3.5 text-[#9ebbd4]" /> Rain & Window
             </span>
-            <button
-              type="button"
-              disabled={!canControlAtmosphere}
-              onClick={() => onUpdateWindow({ clearedPatches: [], fogLevel: 0.65 })}
-              className="text-[11px] text-[#e8a468] hover:underline cursor-pointer"
-            >
-              Refog Glass
-            </button>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                disabled={!canControlAtmosphere}
+                onClick={() => onUpdateWindow({
+                  fogLevel: 0.12,
+                  clearedPatches: [
+                    { x: 0.3, y: 0.5, r: 0.25 },
+                    { x: 0.5, y: 0.5, r: 0.28 },
+                    { x: 0.7, y: 0.5, r: 0.25 },
+                  ],
+                })}
+                className="text-[11px] text-[#cbbdad] hover:text-[#f6f0e8] cursor-pointer disabled:opacity-45"
+              >
+                Wipe Glass
+              </button>
+              <button
+                type="button"
+                disabled={!canControlAtmosphere}
+                onClick={() => onUpdateWindow({ clearedPatches: [], fogLevel: 0.65 })}
+                className="text-[11px] text-[#e8a468] hover:underline cursor-pointer disabled:opacity-45"
+              >
+                Refog Glass
+              </button>
+            </div>
+          </div>
+          <div className="grid grid-cols-5 gap-1 p-1 rounded-lg bg-[#120f0d]">
+            {RAIN_PRESETS.map((preset) => {
+              const active = rainPreset === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  data-testid={`rain-preset-${preset.id}`}
+                  disabled={!canControlAtmosphere}
+                  onClick={() => onChangeRainPreset(preset.id)}
+                  className={`min-h-[30px] px-1 rounded-md text-[10px] font-medium cursor-pointer transition-colors disabled:opacity-45 ${
+                    active ? 'bg-[#312721] text-[#f6f0e8] border border-[#d98a4e]/45' : 'text-[#9c8c7c] hover:text-[#f6f0e8]'
+                  }`}
+                >
+                  {preset.label.replace(' Rain', '')}
+                </button>
+              );
+            })}
           </div>
           <div className="flex items-center gap-3">
             <span className="text-xs text-[#9c8c7c] w-16">Rain</span>

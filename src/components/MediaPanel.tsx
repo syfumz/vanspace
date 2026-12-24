@@ -5,9 +5,11 @@ import {
   Eye,
   FileText,
   Loader2,
+  Minus,
   MonitorUp,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -20,7 +22,8 @@ import {
   X,
   Youtube,
 } from 'lucide-react';
-import type { SharedMediaItem, TVState } from '../shared/types';
+import type { AudioSettings, SharedMediaItem, TVState } from '../shared/types';
+import { computeYouTubeAudioTarget, stepVolume } from '../shared/audioMixer';
 import { extractYouTubeVideoId, formatPlaybackTime, isAllowedMediaMime, MAX_UPLOAD_BYTES } from '../shared/validation';
 import { apiUrl } from '../utils/api';
 import {
@@ -50,8 +53,12 @@ interface MediaPanelProps {
   ytStatus: YouTubePlayerStatus;
   ytErrorInfo: YouTubeErrorInfo | null;
   ytMeta: YouTubeOEmbedMeta | null;
+  ytAutoplayMuted: boolean;
   ytPlayerHandle: YTPlayerHandle | null;
+  audioSettings: AudioSettings;
   focusUrlNonce?: number;
+  onChangeAudio: (patch: Partial<AudioSettings>) => void;
+  onPlayWithGesture: () => void;
   onTryAnotherVideo: () => void;
   onFocusTvCamera: () => void;
   onClose: () => void;
@@ -97,8 +104,12 @@ export function MediaPanel({
   ytStatus,
   ytErrorInfo,
   ytMeta,
+  ytAutoplayMuted,
   ytPlayerHandle,
+  audioSettings,
   focusUrlNonce,
+  onChangeAudio,
+  onPlayWithGesture,
   onTryAnotherVideo,
   onFocusTvCamera,
   onClose,
@@ -120,8 +131,8 @@ export function MediaPanel({
   const [selectedCategory, setSelectedCategory] = useState<'Semua' | CuratedYouTubeVideo['category']>('Semua');
   const [uploading, setUploading] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
-  const [prevVol, setPrevVol] = useState(tv.volume > 0 ? tv.volume : 0.7);
   const [thumbFailed, setThumbFailed] = useState(false);
+  const ytAudioTarget = computeYouTubeAudioTarget(audioSettings);
 
   const screenVideoRef = useRef<HTMLVideoElement>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
@@ -170,6 +181,7 @@ export function MediaPanel({
       return;
     }
     setLocalError(null);
+    onPlayWithGesture();
     onUpdateTv({
       mode: 'youtube',
       youtubeUrl: urlInput.trim(),
@@ -190,11 +202,16 @@ export function MediaPanel({
     } catch {
       // ignore
     }
-    onUpdateTv({ isPlaying: !tv.isPlaying, currentTime: current });
+    const nextPlaying = !tv.isPlaying;
+    if (nextPlaying) {
+      onPlayWithGesture();
+    }
+    onUpdateTv({ isPlaying: nextPlaying, currentTime: current });
   };
 
   const handleRestart = () => {
     if (!tv.videoId) return;
+    onPlayWithGesture();
     onSeekTv(0);
     onUpdateTv({ currentTime: 0, isPlaying: true });
   };
@@ -213,11 +230,26 @@ export function MediaPanel({
   };
 
   const handleToggleMute = () => {
-    if (tv.volume > 0) {
-      setPrevVol(tv.volume);
-      onUpdateTv({ volume: 0 });
-    } else {
-      onUpdateTv({ volume: prevVol || 0.7 });
+    const nextMuted = !audioSettings.videoMuted;
+    const patch: Partial<AudioSettings> = { videoMuted: nextMuted };
+    if (!nextMuted && audioSettings.video <= 0) {
+      patch.video = 0.7;
+    }
+    onChangeAudio(patch);
+    if (!nextMuted) {
+      onPlayWithGesture();
+    }
+  };
+
+  const handleVolumeStep = (delta: number) => {
+    const nextVal = stepVolume(audioSettings.video, delta);
+    const patch: Partial<AudioSettings> = { video: nextVal };
+    if (nextVal > 0 && audioSettings.videoMuted) {
+      patch.videoMuted = false;
+    }
+    onChangeAudio(patch);
+    if (nextVal > 0) {
+      onPlayWithGesture();
     }
   };
 
@@ -316,6 +348,7 @@ export function MediaPanel({
     setUrlInput(item.url);
     setTitleInput(item.title);
     setLocalError(null);
+    onPlayWithGesture();
     onUpdateTv({
       mode: 'youtube',
       youtubeUrl: item.url,
@@ -586,28 +619,100 @@ export function MediaPanel({
                 </button>
               </div>
 
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={handleToggleMute}
-                  aria-label={tv.volume === 0 ? 'Unmute TV' : 'Mute TV'}
-                  className="text-[#cbbdad] hover:text-[#f6f0e8] cursor-pointer"
+              {ytAutoplayMuted && tv.mode === 'youtube' && tv.videoId && !ytAudioTarget.shouldMute && (
+                <div
+                  role="status"
+                  data-testid="yt-autoplay-muted-banner"
+                  className="p-2.5 rounded-lg bg-[#2f2317] border border-[#e8a468]/45 text-[11px] text-[#f5dec3] flex items-center justify-between gap-2"
                 >
-                  {tv.volume === 0 ? <VolumeX className="w-4 h-4 text-[#f28b75]" /> : <Volume2 className="w-4 h-4" />}
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={tv.volume}
-                  aria-label="Room TV volume"
-                  onChange={(e) => onUpdateTv({ volume: Number(e.target.value) })}
-                  className="van-slider"
-                />
-                <span className="text-[11px] font-mono tabular-nums text-[#9c8c7c] w-9 text-right">
-                  {Math.round(tv.volume * 100)}%
-                </span>
+                  <span>
+                    Browser menahan suara otomatis. Tekan Unmute atau tombol suara langsung pada video.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeAudio({ videoMuted: false, masterMuted: false, muted: false });
+                      onPlayWithGesture();
+                    }}
+                    className="px-2.5 py-1 rounded bg-[#d98a4e] text-[#14100e] font-semibold shrink-0 cursor-pointer"
+                  >
+                    Unmute
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="yt-mute-toggle"
+                    onClick={handleToggleMute}
+                    aria-label={audioSettings.videoMuted ? 'Unmute YouTube' : 'Mute YouTube'}
+                    aria-pressed={audioSettings.videoMuted}
+                    className={`w-8 h-8 rounded-md flex items-center justify-center border shrink-0 cursor-pointer ${
+                      ytAudioTarget.shouldMute
+                        ? 'bg-[#3c221e] border-[#f28b75]/45 text-[#f28b75]'
+                        : 'bg-[#231c18] border-[#f6f0e8]/10 text-[#e7ddd0] hover:bg-[#312721]'
+                    }`}
+                  >
+                    {ytAudioTarget.shouldMute ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="yt-vol-down"
+                    onClick={() => handleVolumeStep(-0.1)}
+                    aria-label="YouTube volume down"
+                    className="w-8 h-8 rounded-md bg-[#231c18] hover:bg-[#312721] border border-[#f6f0e8]/10 flex items-center justify-center text-[#cbbdad] hover:text-[#f6f0e8] shrink-0 cursor-pointer"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <input
+                    type="range"
+                    data-testid="yt-volume-slider"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={audioSettings.video}
+                    aria-label="YouTube volume"
+                    onChange={(e) => {
+                      const nextVal = Number(e.target.value);
+                      const patch: Partial<AudioSettings> = { video: nextVal };
+                      if (nextVal > 0 && audioSettings.videoMuted) patch.videoMuted = false;
+                      onChangeAudio(patch);
+                    }}
+                    className={`van-slider ${ytAudioTarget.shouldMute ? 'opacity-50' : ''}`}
+                  />
+                  <button
+                    type="button"
+                    data-testid="yt-vol-up"
+                    onClick={() => handleVolumeStep(0.1)}
+                    aria-label="YouTube volume up"
+                    className="w-8 h-8 rounded-md bg-[#231c18] hover:bg-[#312721] border border-[#f6f0e8]/10 flex items-center justify-center text-[#cbbdad] hover:text-[#f6f0e8] shrink-0 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                  <span
+                    data-testid="yt-volume-value"
+                    className="text-[11px] font-mono tabular-nums text-[#f2c496] w-10 text-right shrink-0"
+                  >
+                    {audioSettings.videoMuted ? 'MUTE' : `${Math.round(audioSettings.video * 100)}%`}
+                  </span>
+                </div>
+
+                {/* Volume level bar */}
+                <div className="h-1 w-full rounded-full bg-[#120f0d] overflow-hidden" aria-hidden="true">
+                  <div
+                    className={`h-full transition-all duration-150 ${
+                      ytAudioTarget.shouldMute ? 'bg-[#8b5548]' : 'bg-[#d98a4e]'
+                    }`}
+                    style={{ width: `${ytAudioTarget.volumePercent}%` }}
+                  />
+                </div>
+                {(audioSettings.masterMuted || audioSettings.muted || audioSettings.master < 0.99) && (
+                  <div className="text-[10px] text-[#9c8c7c]">
+                    Output efektif (Master × YouTube): {ytAudioTarget.shouldMute ? '0% (Muted)' : `${ytAudioTarget.volumePercent}%`}
+                  </div>
+                )}
               </div>
               {tv.videoId && (
                 <div className="text-[11px] text-[#9c8c7c] font-mono">

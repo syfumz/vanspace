@@ -1,4 +1,6 @@
 import type { CharacterConfig, UserPreferences, UserProfile } from '../shared/types';
+import { DEFAULT_AUDIO_SETTINGS, normalizeAudioSettings } from '../shared/audioMixer';
+import { isValidEnvironmentPreset, isValidRainPreset } from '../shared/environment';
 import { DEFAULT_CHARACTER, sanitizeCharacter, sanitizeNickname } from '../shared/validation';
 import { apiUrl } from './api';
 
@@ -10,15 +12,9 @@ export const DEFAULT_PREFS: UserPreferences = {
   cameraSensitivity: 1.0,
   showPlayerLabels: true,
   autoLandscapeHint: true,
-  audio: {
-    environment: 0.6,
-    music: 0.45,
-    radio: 0.55,
-    video: 0.7,
-    voice: 0.85,
-    sfx: 0.55,
-    muted: false,
-  },
+  environmentPreset: 'mountain',
+  rainPreset: 'medium',
+  audio: { ...DEFAULT_AUDIO_SETTINGS },
 };
 
 function generateClientId(): string {
@@ -129,16 +125,15 @@ export function loadPreferences(): UserPreferences {
         cameraSensitivity: typeof parsed.cameraSensitivity === 'number' ? Math.min(2, Math.max(0.3, parsed.cameraSensitivity)) : DEFAULT_PREFS.cameraSensitivity,
         showPlayerLabels: typeof parsed.showPlayerLabels === 'boolean' ? parsed.showPlayerLabels : DEFAULT_PREFS.showPlayerLabels,
         autoLandscapeHint: typeof parsed.autoLandscapeHint === 'boolean' ? parsed.autoLandscapeHint : DEFAULT_PREFS.autoLandscapeHint,
-        audio: {
-          ...DEFAULT_PREFS.audio,
-          ...(parsed.audio ?? {}),
-        },
+        environmentPreset: isValidEnvironmentPreset(parsed.environmentPreset) ? parsed.environmentPreset : DEFAULT_PREFS.environmentPreset,
+        rainPreset: isValidRainPreset(parsed.rainPreset) ? parsed.rainPreset : DEFAULT_PREFS.rainPreset,
+        audio: normalizeAudioSettings(parsed.audio),
       };
     }
   } catch {
     // ignore
   }
-  return { ...DEFAULT_PREFS, audio: { ...DEFAULT_PREFS.audio } };
+  return { ...DEFAULT_PREFS, audio: { ...DEFAULT_AUDIO_SETTINGS } };
 }
 
 export function savePreferences(prefs: UserPreferences): void {
