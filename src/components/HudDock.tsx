@@ -13,12 +13,14 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  Moon,
   Radio,
   RotateCcw,
   Settings,
   Shield,
   Smile,
   Sofa,
+  Tent,
   Tv,
   UserRound,
 } from 'lucide-react';
@@ -36,13 +38,15 @@ interface HudDockProps {
   unreadCount: number;
   isFullscreen: boolean;
   hudHidden: boolean;
-  activePanel: 'none' | 'chat' | 'media' | 'atmosphere' | 'character' | 'privacy';
+  restModeActive?: boolean;
+  campingActive?: boolean;
+  activePanel: 'none' | 'chat' | 'media' | 'atmosphere' | 'rest' | 'camping' | 'character' | 'privacy';
   onToggleHudHidden: () => void;
   onSelectPov: (preset: PovPresetId) => void;
   onToggleSit: () => void;
   onEmote: (action: EmoteType) => void;
   onToggleMic: () => void;
-  onOpenPanel: (panel: 'none' | 'chat' | 'media' | 'atmosphere' | 'character' | 'privacy') => void;
+  onOpenPanel: (panel: 'none' | 'chat' | 'media' | 'atmosphere' | 'rest' | 'camping' | 'character' | 'privacy') => void;
   onOpenSettings: () => void;
   onToggleFullscreen: () => void;
   onLeave: () => void;
@@ -65,6 +69,8 @@ export function HudDock({
   unreadCount,
   isFullscreen,
   hudHidden,
+  restModeActive = false,
+  campingActive = false,
   activePanel,
   onToggleHudHidden,
   onSelectPov,
@@ -429,6 +435,28 @@ export function HudDock({
                 setShowPovMenu(false);
                 setShowEmotes(false);
                 onOpenPanel(activePanel === 'atmosphere' ? 'none' : 'atmosphere');
+              }}
+            />
+            <DockButton
+              icon={Moon}
+              label="Rest"
+              title="Sleep & Relax Mode"
+              active={activePanel === 'rest' || restModeActive}
+              onClick={() => {
+                setShowPovMenu(false);
+                setShowEmotes(false);
+                onOpenPanel(activePanel === 'rest' ? 'none' : 'rest');
+              }}
+            />
+            <DockButton
+              icon={Tent}
+              label="Park"
+              title="Park / Camping Mode"
+              active={activePanel === 'camping' || campingActive}
+              onClick={() => {
+                setShowPovMenu(false);
+                setShowEmotes(false);
+                onOpenPanel(activePanel === 'camping' ? 'none' : 'camping');
               }}
             />
             <DockButton

@@ -6,9 +6,13 @@ import {
   fbm2D,
   getRainPresetConfig,
   hash2D,
+  lerpAtmospherePalette,
 } from '../shared/environment';
-import { roadCurveOffsetZ, wrapCorridorX, type TravelState } from '../shared/travelEngine';
+import { blendRoadCurveZ, roadCurveOffsetZ, wrapCorridorX, type TravelState } from '../shared/travelEngine';
+import { computeTunnelMetrics } from '../shared/worldZones';
 import type { ProceduralTextureSet } from './textures';
+import { buildLivingRoadActors } from './livingRoadActors';
+import { buildWorldLandmarks } from './worldLandmarks';
 
 export interface OutdoorWorldController {
   root: THREE.Group;
@@ -19,6 +23,7 @@ export interface OutdoorWorldController {
     thunderDelayMs: number | null;
     skyPalette: ReturnType<typeof computeAtmospherePalette>;
     effectiveFogDensity: number;
+    tunnelFactor: number;
   };
   dispose: () => void;
 }
@@ -36,6 +41,10 @@ const _s = new THREE.Vector3();
 const _p = new THREE.Vector3();
 const _e = new THREE.Euler();
 const _col = new THREE.Color();
+const _sunCol = new THREE.Color();
+const _fogCol = new THREE.Color();
+const _sunsetTint = new THREE.Color(0xd9733f);
+const _tunnelFogTint = new THREE.Color(0x14171c);
 
 function prepForMerge(geo: THREE.BufferGeometry): THREE.BufferGeometry {
   const g = geo.index ? geo.toNonIndexed() : geo.clone();
@@ -235,6 +244,54 @@ function corridorTerrainHeight(x: number, z: number, preset: EnvironmentPreset):
   return roadBaseY + smoothSide * (hill * 4.2 + det * 0.7) + aheadRamp * aheadRamp * (hill * 9.5) * Math.min(1, liftDist / 10);
 }
 
+function smooth01(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return c * c * (3 - 2 * c);
+}
+
+interface SpatialTransitionFilter {
+  mode: 'origin' | 'dest';
+  frontX: number;
+  band: number;
+}
+
+function spatialWeight(wx: number, filter?: SpatialTransitionFilter): number {
+  if (!filter) return 1;
+  const u = (wx - (filter.frontX - filter.band * 0.5)) / filter.band;
+  const s = smooth01(u);
+  return filter.mode === 'dest' ? s : 1 - s;
+}
+
+const _cGrassMtn = new THREE.Color(0x314930);
+const _cGrassCountry = new THREE.Color(0x456633);
+const _cGrassForest = new THREE.Color(0x223820);
+const _cField = new THREE.Color(0x6d6a36);
+const _cMoss = new THREE.Color(0x283a27);
+const _cRock = new THREE.Color(0x4a5054);
+const _cSnow = new THREE.Color(0xd2dce4);
+const _cShore = new THREE.Color(0x4d4537);
+const _cCityGround = new THREE.Color(0x232833);
+
+function writeTerrainVertexColor(x: number, z: number, y: number, preset: EnvironmentPreset, out: THREE.Color) {
+  if (preset === 'city') {
+    out.copy(_cCityGround);
+    return;
+  }
+  const cGrass = preset === 'countryside' ? _cGrassCountry : preset === 'forest' ? _cGrassForest : _cGrassMtn;
+  const n = fbm2D(x * 0.09, z * 0.09, 2, 17);
+  if (preset === 'lakeside' && y < ROAD_Y - 0.1) {
+    out.copy(_cShore).lerp(_cMoss, Math.max(0, Math.min(1, (y - ROAD_Y + 0.85) * 1.4)));
+  } else if (y > 16.5 && preset === 'mountain') {
+    out.copy(_cRock).lerp(_cSnow, Math.min(1, (y - 16.5) / 6.5));
+  } else if (y > 7.0 && (preset === 'mountain' || preset === 'lakeside')) {
+    out.copy(cGrass).lerp(_cRock, Math.min(1, (y - 7.0) / 9));
+  } else if (preset === 'countryside' && n > 0.54) {
+    out.copy(cGrass).lerp(_cField, (n - 0.54) * 1.6);
+  } else {
+    out.copy(cGrass).lerp(_cMoss, n * 0.6);
+  }
+}
+
 /**
  * Full 360-degree terrain mesh wrapping LEFT (-Z), RIGHT (+Z), AHEAD (+X), and BEHIND (-X) of the camper van.
  */
@@ -248,13 +305,6 @@ function buildUnifiedTerrainMesh(
   geo.rotateX(-Math.PI / 2);
   const pos = geo.attributes.position;
   const colors = new Float32Array(pos.count * 3);
-
-  const cGrass = new THREE.Color(preset === 'countryside' ? 0x456633 : preset === 'forest' ? 0x223820 : 0x314930);
-  const cField = new THREE.Color(0x6d6a36);
-  const cMoss = new THREE.Color(0x283a27);
-  const cRock = new THREE.Color(0x4a5054);
-  const cSnow = new THREE.Color(0xd2dce4);
-  const cShore = new THREE.Color(0x4d4537);
   const tmp = new THREE.Color();
 
   for (let i = 0; i < pos.count; i++) {
@@ -263,18 +313,7 @@ function buildUnifiedTerrainMesh(
     const y = corridorTerrainHeight(x, z, preset);
     pos.setXYZ(i, x, y, z);
 
-    const n = fbm2D(x * 0.09, z * 0.09, 2, 17);
-    if (preset === 'lakeside' && y < ROAD_Y - 0.1) {
-      tmp.copy(cShore).lerp(cMoss, Math.max(0, Math.min(1, (y - ROAD_Y + 0.85) * 1.4)));
-    } else if (y > 16.5 && preset === 'mountain') {
-      tmp.copy(cRock).lerp(cSnow, Math.min(1, (y - 16.5) / 6.5));
-    } else if (y > 7.0 && (preset === 'mountain' || preset === 'lakeside')) {
-      tmp.copy(cGrass).lerp(cRock, Math.min(1, (y - 7.0) / 9));
-    } else if (preset === 'countryside' && n > 0.54) {
-      tmp.copy(cGrass).lerp(cField, (n - 0.54) * 1.6);
-    } else {
-      tmp.copy(cGrass).lerp(cMoss, n * 0.6);
-    }
+    writeTerrainVertexColor(x, z, y, preset, tmp);
     colors[i * 3] = tmp.r;
     colors[i * 3 + 1] = tmp.g;
     colors[i * 3 + 2] = tmp.b;
@@ -315,7 +354,14 @@ interface ScrollForestHandle {
   trunks: THREE.InstancedMesh;
   canopies: THREE.InstancedMesh;
   spots: ScrollTreeSpot[];
-  updateScroll: (scrollDistance: number, env: EnvironmentPreset, swayZ: number) => void;
+  updateScroll: (
+    scrollDistance: number,
+    swayZ: number,
+    curveZFn: (x: number) => number,
+    heightFn: (x: number, z: number) => number,
+    filter?: SpatialTransitionFilter,
+    excludeSpan?: { minX: number; maxX: number },
+  ) => void;
 }
 
 function buildScrollForest(
@@ -343,17 +389,33 @@ function buildScrollForest(
   });
   if (canopies.instanceColor) canopies.instanceColor.needsUpdate = true;
 
-  const updateScroll = (scrollDistance: number, activeEnv: EnvironmentPreset, swayZ: number) => {
+  const updateScroll = (
+    scrollDistance: number,
+    swayZ: number,
+    curveZFn: (x: number) => number,
+    heightFn: (x: number, z: number) => number,
+    filter?: SpatialTransitionFilter,
+    excludeSpan?: { minX: number; maxX: number },
+  ) => {
     for (let i = 0; i < spots.length; i++) {
       const sp = spots[i];
       const wx = wrapCorridorX(sp.baseX, scrollDistance, CORRIDOR_MIN_X, CORRIDOR_MAX_X);
-      const wz = roadCurveOffsetZ(wx, activeEnv) + sp.offsetZ;
-      const wy = corridorTerrainHeight(wx, wz, activeEnv) - 0.14;
-      _e.set(sp.lean, sp.rot, sp.lean * 0.7 + swayZ);
-      _q.setFromEuler(_e);
-      _p.set(wx, wy, wz);
-      _s.set(sp.s * (preset === 'pine' ? 0.92 : 1.0), sp.s, sp.s * (preset === 'pine' ? 0.92 : 1.0));
-      _m.compose(_p, _q, _s);
+      const inTunnel = Boolean(excludeSpan && wx >= excludeSpan.minX && wx <= excludeSpan.maxX && Math.abs(sp.offsetZ) < 16.5);
+      const w = inTunnel ? 0 : spatialWeight(wx, filter);
+      if (w <= 0.015) {
+        _p.set(wx, -60, 0);
+        _s.set(0, 0, 0);
+        _m.compose(_p, _q, _s);
+      } else {
+        const wz = curveZFn(wx) + sp.offsetZ;
+        const wy = heightFn(wx, wz) - 0.14;
+        _e.set(sp.lean, sp.rot, sp.lean * 0.7 + swayZ);
+        _q.setFromEuler(_e);
+        _p.set(wx, wy, wz);
+        const effS = sp.s * w;
+        _s.set(effS * (preset === 'pine' ? 0.92 : 1.0), effS, effS * (preset === 'pine' ? 0.92 : 1.0));
+        _m.compose(_p, _q, _s);
+      }
       trunks.setMatrixAt(i, _m);
       canopies.setMatrixAt(i, _m);
     }
@@ -361,7 +423,12 @@ function buildScrollForest(
     canopies.instanceMatrix.needsUpdate = true;
   };
 
-  updateScroll(0, env, 0);
+  updateScroll(
+    0,
+    0,
+    (x) => roadCurveOffsetZ(x, env),
+    (x, z) => corridorTerrainHeight(x, z, env),
+  );
   group.add(trunks, canopies);
   return { group, trunks, canopies, spots, updateScroll };
 }
@@ -433,12 +500,17 @@ export function buildOutdoorWorlds(
   let activeEnv: EnvironmentPreset = 'mountain';
   let activeTime: TimeOfDay = 'night';
   let activeRainIntensity = 0.58;
+  let smoothedRainIntensity = 0.58;
+  let smoothedWetness = 0.78;
   let activeRainPreset: RainPreset = 'medium';
   let activeQuality: QualityPreset = 'high';
   let windStrength = 0.45;
   let lightningFlash = 0;
   let nextLightningAt = 6.0;
   let lastScrollApplied = -1;
+  let lastTransSig = '';
+  let lastNormalUpdateT = -1;
+  let wasTransitioning = false;
 
   // --- 1. ATMOSPHERIC SKY DOME ---
   const skyUniforms = {
@@ -452,7 +524,7 @@ export function buildOutdoorWorlds(
     uSunColor: { value: new THREE.Color(0xdce8ff) },
     uFlash: { value: 0 },
   };
-  const skyGeo = new THREE.SphereGeometry(132, 32, 20);
+  const skyGeo = new THREE.SphereGeometry(190, 32, 20);
   const skyMat = new THREE.ShaderMaterial({
     uniforms: skyUniforms,
     side: THREE.BackSide,
@@ -583,6 +655,25 @@ export function buildOutdoorWorlds(
     root.add(roadMeshes[k]);
   });
 
+  // Reusable morphing road mesh shown only during continuous dual-biome transitions
+  const blendedRoadGeo = buildHighwayGeometry('mountain');
+  const blendedRoadBaseX = new Float32Array(blendedRoadGeo.attributes.position.count);
+  const blendedRoadLocalZ = new Float32Array(blendedRoadGeo.attributes.position.count);
+  const blendedRoadY = new Float32Array(blendedRoadGeo.attributes.position.count);
+  {
+    const rp = blendedRoadGeo.attributes.position;
+    for (let i = 0; i < rp.count; i++) {
+      const rx = rp.getX(i);
+      blendedRoadBaseX[i] = rx;
+      blendedRoadLocalZ[i] = rp.getZ(i) - roadCurveOffsetZ(rx, 'mountain');
+      blendedRoadY[i] = rp.getY(i);
+    }
+  }
+  const blendedRoadMesh = new THREE.Mesh(blendedRoadGeo, highwayMat);
+  blendedRoadMesh.receiveShadow = true;
+  blendedRoadMesh.visible = false;
+  root.add(blendedRoadMesh);
+
   // Van twin headlight beam wash on highway straight ahead (Evening/Night)
   const headlightWashMat = new THREE.MeshBasicMaterial({
     map: tex.mistTex,
@@ -627,18 +718,39 @@ export function buildOutdoorWorlds(
   shrubInst.frustumCulled = false;
   root.add(shrubInst);
 
-  const updateRoadsidePostsAndShrubs = (scrollDistance: number, env: EnvironmentPreset) => {
+  const updateRoadsidePostsAndShrubs = (
+    scrollDistance: number,
+    curveZFn: (x: number) => number,
+    heightFn: (x: number, z: number) => number,
+    filter?: SpatialTransitionFilter,
+    excludeSpan?: { minX: number; maxX: number },
+  ) => {
     const spacing = (CORRIDOR_MAX_X - CORRIDOR_MIN_X) / POST_COUNT;
     let idx = 0;
     for (let i = 0; i < POST_COUNT; i++) {
       const wx = wrapCorridorX(CORRIDOR_MIN_X + i * spacing, scrollDistance, CORRIDOR_MIN_X, CORRIDOR_MAX_X);
-      const rc = roadCurveOffsetZ(wx, env);
+      const rc = curveZFn(wx);
+      const inTunnel = Boolean(excludeSpan && wx >= excludeSpan.minX && wx <= excludeSpan.maxX);
+      const w = inTunnel ? 0 : spatialWeight(wx, filter);
       for (const side of [-1, 1]) {
-        const wz = rc + side * (ROAD_HALF_WIDTH + 0.35);
-        _m.makeTranslation(wx, ROAD_Y + 0.42, wz);
-        postsInst.setMatrixAt(idx, _m);
-        _m.makeTranslation(wx, ROAD_Y + 0.72, wz - side * 0.04);
-        reflInst.setMatrixAt(idx, _m);
+        if (w <= 0.02) {
+          _p.set(wx, -60, 0);
+          _s.set(0, 0, 0);
+          _q.identity();
+          _m.compose(_p, _q, _s);
+          postsInst.setMatrixAt(idx, _m);
+          reflInst.setMatrixAt(idx, _m);
+        } else {
+          const wz = rc + side * (ROAD_HALF_WIDTH + 0.35);
+          _q.identity();
+          _s.set(w, w, w);
+          _p.set(wx, ROAD_Y + 0.42 * w, wz);
+          _m.compose(_p, _q, _s);
+          postsInst.setMatrixAt(idx, _m);
+          _p.set(wx, ROAD_Y + 0.72 * w, wz - side * 0.04);
+          _m.compose(_p, _q, _s);
+          reflInst.setMatrixAt(idx, _m);
+        }
         idx++;
       }
     }
@@ -648,13 +760,23 @@ export function buildOutdoorWorlds(
     for (let i = 0; i < SHRUB_COUNT; i++) {
       const sp = shrubSpots[i];
       const wx = wrapCorridorX(sp.baseX, scrollDistance, CORRIDOR_MIN_X, CORRIDOR_MAX_X);
-      const wz = roadCurveOffsetZ(wx, env) + sp.offsetZ;
-      const wy = corridorTerrainHeight(wx, wz, env) - 0.04;
-      _e.set(0, sp.rot, 0);
-      _q.setFromEuler(_e);
-      _p.set(wx, wy, wz);
-      _s.set(sp.s, sp.s * (0.85 + (i % 3) * 0.12), sp.s);
-      _m.compose(_p, _q, _s);
+      const inTunnel = Boolean(excludeSpan && wx >= excludeSpan.minX && wx <= excludeSpan.maxX && Math.abs(sp.offsetZ) < 15.5);
+      const w = inTunnel ? 0 : spatialWeight(wx, filter);
+      if (w <= 0.02) {
+        _p.set(wx, -60, 0);
+        _s.set(0, 0, 0);
+        _q.identity();
+        _m.compose(_p, _q, _s);
+      } else {
+        const wz = curveZFn(wx) + sp.offsetZ;
+        const wy = heightFn(wx, wz) - 0.04;
+        _e.set(0, sp.rot, 0);
+        _q.setFromEuler(_e);
+        _p.set(wx, wy, wz);
+        const effS = sp.s * w;
+        _s.set(effS, effS * (0.85 + (i % 3) * 0.12), effS);
+        _m.compose(_p, _q, _s);
+      }
       shrubInst.setMatrixAt(i, _m);
     }
     shrubInst.instanceMatrix.needsUpdate = true;
@@ -663,6 +785,19 @@ export function buildOutdoorWorlds(
   // --- 3. 5 UNIFIED 360° BIOME GROUPS ---
   const segX = isSoftwareGl ? 36 : 56;
   const segZ = isSoftwareGl ? 30 : 44;
+
+  // Reusable unified morphing terrain mesh shown ONLY during active dual-biome transitions (zero z-fighting!)
+  const blendedTerrainMesh = buildUnifiedTerrainMesh('mountain', tex, segX, segZ);
+  blendedTerrainMesh.visible = false;
+  const blendedBaseXZ = new Float32Array(blendedTerrainMesh.geometry.attributes.position.count * 2);
+  {
+    const tp = blendedTerrainMesh.geometry.attributes.position;
+    for (let i = 0; i < tp.count; i++) {
+      blendedBaseXZ[i * 2] = tp.getX(i);
+      blendedBaseXZ[i * 2 + 1] = tp.getZ(i);
+    }
+  }
+  root.add(blendedTerrainMesh);
 
   // Helper to generate corridor tree spots lining BOTH left (-Z) and right (+Z) sides
   function makeCorridorTreeSpots(count: number, seed: number, minLat: number, maxLat: number, skipLeftLake = false): ScrollTreeSpot[] {
@@ -687,7 +822,8 @@ export function buildOutdoorWorlds(
   // A. MOUNTAIN RETREAT (winding alpine road, towering distant peaks ahead, flanking pines & valley mist)
   const mountainGroup = new THREE.Group();
   mountainGroup.name = 'EnvMountain';
-  mountainGroup.add(buildUnifiedTerrainMesh('mountain', tex, segX, segZ));
+  const mtnTerrain = buildUnifiedTerrainMesh('mountain', tex, segX, segZ);
+  mountainGroup.add(mtnTerrain);
   const mtnForest = buildScrollForest(
     'pine',
     makeCorridorTreeSpots(isSoftwareGl ? 96 : 136, 101, 6.2, 34),
@@ -718,7 +854,8 @@ export function buildOutdoorWorlds(
   // B. LAKESIDE (curved coastal highway hugging reflective alpine lake on left AND ahead!)
   const lakesideGroup = new THREE.Group();
   lakesideGroup.name = 'EnvLakeside';
-  lakesideGroup.add(buildUnifiedTerrainMesh('lakeside', tex, segX, segZ));
+  const lakeTerrain = buildUnifiedTerrainMesh('lakeside', tex, segX, segZ);
+  lakesideGroup.add(lakeTerrain);
   const lakeForest = buildScrollForest(
     'pine',
     makeCorridorTreeSpots(isSoftwareGl ? 76 : 108, 202, 6.6, 30, true),
@@ -793,7 +930,8 @@ export function buildOutdoorWorlds(
   // C. COUNTRYSIDE (rolling green/golden meadows, oak trees & scrolling cozy timber cottages!)
   const countryGroup = new THREE.Group();
   countryGroup.name = 'EnvCountryside';
-  countryGroup.add(buildUnifiedTerrainMesh('countryside', tex, segX, segZ));
+  const countryTerrain = buildUnifiedTerrainMesh('countryside', tex, segX, segZ);
+  countryGroup.add(countryTerrain);
   const countryForest = buildScrollForest(
     'broadleaf',
     makeCorridorTreeSpots(isSoftwareGl ? 62 : 88, 303, 8.2, 34),
@@ -816,7 +954,8 @@ export function buildOutdoorWorlds(
   // D. FOREST RETREAT (dense cathedral of pine & oak trees lining BOTH sides of the forest road!)
   const forestGroup = new THREE.Group();
   forestGroup.name = 'EnvForest';
-  forestGroup.add(buildUnifiedTerrainMesh('forest', tex, segX, segZ));
+  const forestTerrain = buildUnifiedTerrainMesh('forest', tex, segX, segZ);
+  forestGroup.add(forestTerrain);
   const fPines = buildScrollForest(
     'pine',
     makeCorridorTreeSpots(isSoftwareGl ? 92 : 128, 404, 5.8, 28),
@@ -837,9 +976,10 @@ export function buildOutdoorWorlds(
   );
   forestGroup.add(fPines.group, fOaks.group);
   const sunShaftMat = new THREE.MeshBasicMaterial({
+    map: tex.mistTex,
     color: 0xffebc2,
     transparent: true,
-    opacity: 0.08,
+    opacity: 0.14,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
     side: THREE.DoubleSide,
@@ -919,13 +1059,17 @@ export function buildOutdoorWorlds(
   }
 
   // Distant skyline cluster framing the straight-ahead windshield horizon
+  const skyTowers: Array<{ mesh: THREE.Mesh; baseX: number; baseY: number; z: number; h: number }> = [];
   for (let i = 0; i < 8; i++) {
     const bw = 6 + (i % 3) * 2.5;
     const bh = 18 + hash2D(i, 9, 610) * 24;
     const bz = -28 + i * 8;
+    const baseX = 114 + (i % 2) * 8;
+    const baseY = bh / 2 + ROAD_Y;
     const skyTower = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, bw * 0.9), towerMat);
-    skyTower.position.set(114 + (i % 2) * 8, bh / 2 + ROAD_Y, bz);
+    skyTower.position.set(baseX, baseY, bz);
     cityGroup.add(skyTower);
+    skyTowers.push({ mesh: skyTower, baseX, baseY, z: bz, h: bh });
   }
 
   // Scrolling streetlamps lining BOTH sides of the urban highway
@@ -973,9 +1117,18 @@ export function buildOutdoorWorlds(
   }
   root.add(cityGroup);
 
-  // --- 4. SHARED TRAFFIC CARS (driving ahead & oncoming along the curved road!) ---
+  // --- 4. SHARED TRAFFIC CARS (sparse world-space dt-integrated sedans!) ---
   const trafficGroup = new THREE.Group();
-  const cars: Array<{ group: THREE.Group; dir: number; speed: number; laneOffset: number; phaseX: number }> = [];
+  const cars: Array<{
+    group: THREE.Group;
+    dir: 1 | -1;
+    cruiseSpeed: number;
+    currentSpeed: number;
+    laneOffset: number;
+    x: number;
+    active: boolean;
+    cooldownSec: number;
+  }> = [];
   const headMat = new THREE.MeshBasicMaterial({ color: 0xfff4d4 });
   const tailMat = new THREE.MeshBasicMaterial({ color: 0xff3b2f });
   const carGlassMat = new THREE.MeshStandardMaterial({ color: 0x0c1420, roughness: 0.12, metalness: 0.85 });
@@ -1003,9 +1156,10 @@ export function buildOutdoorWorlds(
   const wheelGeo = new THREE.CylinderGeometry(0.18, 0.18, 0.12, 12);
   wheelGeo.rotateX(Math.PI / 2);
 
-  for (let i = 0; i < 5; i++) {
+  // Pool of 2 sedans max (combined with max 1 vehicle in livingRoadActors => strictly 0..3 total vehicles!)
+  for (let i = 0; i < 2; i++) {
     const cg = new THREE.Group();
-    const dir = i % 2 === 0 ? -1 : 1; // oncoming left lane (-Z), same-direction ahead right lane (+Z)
+    const dir: 1 | -1 = i === 0 ? -1 : 1; // 0 = oncoming lane (-Z), 1 = same-direction lane (+Z)
     const body = new THREE.Mesh(
       carBodyGeo,
       new THREE.MeshStandardMaterial({ color: carColors[i % carColors.length], roughness: 0.24, metalness: 0.72 }),
@@ -1036,17 +1190,27 @@ export function buildOutdoorWorlds(
     beamGlow.rotation.x = -Math.PI / 2;
     beamGlow.position.set(2.8, 0.025, 0);
     cg.add(beamGlow);
-    if (dir < 0) cg.rotation.y = Math.PI;
+    cg.visible = false;
     trafficGroup.add(cg);
     cars.push({
       group: cg,
       dir,
-      speed: dir > 0 ? 7.5 + i * 0.9 : 11.5 + i * 1.1,
+      cruiseSpeed: dir > 0 ? 11.4 : 10.6,
+      currentSpeed: dir > 0 ? 11.4 : 10.6,
       laneOffset: dir < 0 ? -2.25 : 2.15,
-      phaseX: 24 + i * 24,
+      x: dir < 0 ? 128 : 54,
+      active: i === 0,
+      cooldownSec: i === 0 ? 0 : 16,
     });
   }
   root.add(trafficGroup);
+
+  // --- 4B. LIVING ROAD ACTORS (cows, goats, ducks, villagers, motorcycles, trucks, road work) & ZONE LANDMARKS (waterfall, bridge, tunnel, SPBU, warung, rice paddies, gantry, speedbumps) ---
+  const livingActors = buildLivingRoadActors(tex);
+  root.add(livingActors.root);
+
+  const worldLandmarks = buildWorldLandmarks(tex);
+  root.add(worldLandmarks.root);
 
   // --- 5. FULL-WRAP 3D RAIN (Front windshield + left & right side windows, dry cabin!) ---
   const MAX_RAIN = 620;
@@ -1093,36 +1257,164 @@ export function buildOutdoorWorlds(
     attr.needsUpdate = true;
   };
 
-  function updateBiomePropsScroll(scrollDist: number, env: EnvironmentPreset, elapsed: number) {
-    updateRoadsidePostsAndShrubs(scrollDist, env);
-    const sway = Math.sin(elapsed * 0.55) * 0.002 * (0.5 + windStrength);
+  const _tmpColA = new THREE.Color();
+  const _tmpColB = new THREE.Color();
 
+  function updateBlendedGeometry(
+    origin: EnvironmentPreset,
+    dest: EnvironmentPreset,
+    t: number,
+    frontX: number,
+    forceNormals: boolean,
+  ) {
+    // 1. Morph highway road curve smoothly between origin and destination
+    const rp = blendedRoadGeo.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < rp.count; i++) {
+      const rx = blendedRoadBaseX[i];
+      const curveZ = blendRoadCurveZ(rx, origin, dest, t);
+      rp.setXYZ(i, rx, blendedRoadY[i], blendedRoadLocalZ[i] + curveZ);
+    }
+    rp.needsUpdate = true;
+
+    // 2. Morph unified terrain heights & vertex colors smoothly along frontX (zero z-fighting!)
+    const tp = blendedTerrainMesh.geometry.attributes.position as THREE.BufferAttribute;
+    const tc = blendedTerrainMesh.geometry.attributes.color as THREE.BufferAttribute;
+    const halfBand = 18;
+    const invBand = 1 / (halfBand * 2);
+
+    for (let i = 0; i < tp.count; i++) {
+      const x = blendedBaseXZ[i * 2];
+      const z = blendedBaseXZ[i * 2 + 1];
+      const localW = smooth01((x - (frontX - halfBand)) * invBand);
+      const yA = corridorTerrainHeight(x, z, origin);
+      const yB = corridorTerrainHeight(x, z, dest);
+      let y = yA + (yB - yA) * localW;
+
+      // Guarantee entire morphed road corridor stays strictly recessed below pavement
+      const rc = blendRoadCurveZ(x, origin, dest, t);
+      if (Math.abs(z - rc) <= ROAD_HALF_WIDTH + 1.08) {
+        y = Math.min(y, ROAD_Y - 0.42);
+      }
+
+      tp.setY(i, y);
+
+      writeTerrainVertexColor(x, z, yA, origin, _tmpColA);
+      writeTerrainVertexColor(x, z, yB, dest, _tmpColB);
+      _tmpColA.lerp(_tmpColB, localW);
+      tc.setXYZ(i, _tmpColA.r, _tmpColA.g, _tmpColA.b);
+    }
+    tp.needsUpdate = true;
+    tc.needsUpdate = true;
+
+    if (forceNormals || Math.abs(t - lastNormalUpdateT) >= 0.018) {
+      lastNormalUpdateT = t;
+      blendedTerrainMesh.geometry.computeVertexNormals();
+    }
+  }
+
+  function updateSingleBiomeProps(
+    scrollDist: number,
+    env: EnvironmentPreset,
+    sway: number,
+    curveZFn: (x: number) => number,
+    heightFn: (x: number, z: number) => number,
+    filter?: SpatialTransitionFilter,
+    excludeSpan?: { minX: number; maxX: number },
+  ) {
     if (env === 'mountain') {
-      mtnForest.updateScroll(scrollDist, env, sway);
+      mtnForest.updateScroll(scrollDist, sway, curveZFn, heightFn, filter, excludeSpan);
     } else if (env === 'lakeside') {
-      lakeForest.updateScroll(scrollDist, env, sway);
+      lakeForest.updateScroll(scrollDist, sway, curveZFn, heightFn, filter, excludeSpan);
     } else if (env === 'countryside') {
-      countryForest.updateScroll(scrollDist, env, sway);
+      countryForest.updateScroll(scrollDist, sway, curveZFn, heightFn, filter, excludeSpan);
       countryCottages.forEach((c) => {
         const wx = wrapCorridorX(c.baseX, scrollDist, CORRIDOR_MIN_X, CORRIDOR_MAX_X);
-        const wz = roadCurveOffsetZ(wx, env) + c.offsetZ;
-        const wy = corridorTerrainHeight(wx, wz, env) - 0.15;
+        const w = spatialWeight(wx, filter);
+        c.mesh.visible = w > 0.02;
+        if (!c.mesh.visible) return;
+        const wz = curveZFn(wx) + c.offsetZ;
+        const wy = heightFn(wx, wz) - 0.15;
         c.mesh.position.set(wx, wy, wz);
         c.mesh.rotation.y = c.rotY;
+        c.mesh.scale.setScalar(w);
       });
     } else if (env === 'forest') {
-      fPines.updateScroll(scrollDist, env, sway * 1.2);
-      fOaks.updateScroll(scrollDist, env, sway * 0.8);
+      fPines.updateScroll(scrollDist, sway * 1.2, curveZFn, heightFn, filter, excludeSpan);
+      fOaks.updateScroll(scrollDist, sway * 0.8, curveZFn, heightFn, filter, excludeSpan);
     } else if (env === 'city') {
       cityTowers.forEach((t) => {
         const wx = wrapCorridorX(t.baseX, scrollDist, CORRIDOR_MIN_X, CORRIDOR_MAX_X);
-        t.group.position.set(wx, 0, roadCurveOffsetZ(wx, env) + t.offsetZ);
+        const w = spatialWeight(wx, filter);
+        t.group.visible = w > 0.02;
+        if (!t.group.visible) return;
+        t.group.position.set(wx, 0, curveZFn(wx) + t.offsetZ);
+        t.group.scale.set(1, 0.25 + w * 0.75, 1);
       });
       streetLamps.forEach((sl) => {
         const wx = wrapCorridorX(sl.baseX, scrollDist, CORRIDOR_MIN_X, CORRIDOR_MAX_X);
-        sl.group.position.set(wx, 0, roadCurveOffsetZ(wx, env) + sl.side * (ROAD_HALF_WIDTH + 0.55));
+        const w = spatialWeight(wx, filter);
+        sl.group.visible = w > 0.02;
+        if (!sl.group.visible) return;
+        sl.group.position.set(wx, 0, curveZFn(wx) + sl.side * (ROAD_HALF_WIDTH + 0.55));
+        sl.group.scale.setScalar(w);
       });
     }
+  }
+
+  function updateBiomePropsScroll(
+    scrollDist: number,
+    env: EnvironmentPreset,
+    elapsed: number,
+    excludeSpan?: { minX: number; maxX: number },
+  ) {
+    const curveZFn = (x: number) => roadCurveOffsetZ(x, env);
+    const heightFn = (x: number, z: number) => corridorTerrainHeight(x, z, env);
+    updateRoadsidePostsAndShrubs(scrollDist, curveZFn, heightFn, undefined, excludeSpan);
+    const sway = Math.sin(elapsed * 0.55) * 0.002 * (0.5 + windStrength);
+    updateSingleBiomeProps(scrollDist, env, sway, curveZFn, heightFn, undefined, excludeSpan);
+  }
+
+  function resetStaticBiomeState(env: EnvironmentPreset) {
+    blendedTerrainMesh.visible = false;
+    blendedRoadMesh.visible = false;
+    mtnTerrain.visible = true;
+    lakeTerrain.visible = true;
+    countryTerrain.visible = true;
+    forestTerrain.visible = true;
+    cityGround.visible = true;
+
+    mountainGroup.visible = env === 'mountain';
+    lakesideGroup.visible = env === 'lakeside';
+    countryGroup.visible = env === 'countryside';
+    forestGroup.visible = env === 'forest';
+    cityGroup.visible = env === 'city';
+    shrubInst.visible = env !== 'city';
+    postsInst.visible = env !== 'city';
+    reflInst.visible = env !== 'city';
+
+    (Object.keys(roadMeshes) as EnvironmentPreset[]).forEach((k) => {
+      roadMeshes[k].visible = k === env;
+    });
+
+    lakeMesh.position.set(34, ROAD_Y - 0.34, -32);
+    mistMat.opacity = 0.34;
+    countryCottages.forEach((c) => {
+      c.mesh.visible = true;
+      c.mesh.scale.setScalar(1);
+    });
+    cityTowers.forEach((t) => {
+      t.group.visible = true;
+      t.group.scale.setScalar(1);
+    });
+    streetLamps.forEach((sl) => {
+      sl.group.visible = true;
+      sl.group.scale.setScalar(1);
+    });
+    skyTowers.forEach((st) => {
+      st.mesh.visible = true;
+      st.mesh.position.set(st.baseX, st.baseY, st.z);
+    });
+    trafficGroup.visible = env === 'city' || env === 'mountain' || env === 'countryside';
   }
 
   function applyEnvironment(
@@ -1139,18 +1431,10 @@ export function buildOutdoorWorlds(
     const rCfg = getRainPresetConfig(rainPreset);
     windStrength = rCfg.windStrength * (0.4 + activeRainIntensity * 0.6);
 
-    mountainGroup.visible = env === 'mountain';
-    lakesideGroup.visible = env === 'lakeside';
-    countryGroup.visible = env === 'countryside';
-    forestGroup.visible = env === 'forest';
-    cityGroup.visible = env === 'city';
-    shrubInst.visible = env !== 'city';
-    postsInst.visible = env !== 'city';
-    reflInst.visible = env !== 'city';
-
-    (Object.keys(roadMeshes) as EnvironmentPreset[]).forEach((k) => {
-      roadMeshes[k].visible = k === env;
-    });
+    if (!wasTransitioning) {
+      resetStaticBiomeState(env);
+      lastTransSig = '';
+    }
 
     const pal = computeAtmospherePalette(env, timeOfDay, activeRainIntensity);
     skyUniforms.uZenith.value.setHex(pal.zenith);
@@ -1176,10 +1460,12 @@ export function buildOutdoorWorlds(
 
     towerMat.emissiveIntensity = timeOfDay === 'day' ? 0.28 : timeOfDay === 'evening' ? 0.88 : 1.25;
     lampHaloMat.opacity = timeOfDay === 'day' ? 0.0 : timeOfDay === 'evening' ? 0.42 : 0.62;
+    roadReflMat.opacity = timeOfDay === 'day' ? 0.0 : timeOfDay === 'evening' ? 0.22 : 0.28;
     cottageWinMat.color.setHex(timeOfDay === 'day' ? 0x6f8498 : 0xffcb80);
-    trafficGroup.visible = env === 'city' || env === 'mountain' || env === 'countryside';
 
-    updateBiomePropsScroll(Math.max(0, lastScrollApplied), activeEnv, 0);
+    if (!wasTransitioning) {
+      updateBiomePropsScroll(Math.max(0, lastScrollApplied), activeEnv, 0);
+    }
   }
 
   function setQuality(q: QualityPreset) {
@@ -1194,56 +1480,241 @@ export function buildOutdoorWorlds(
 
     const scrollDist = travel?.scrollDistance ?? 0;
     const speedMps = travel?.speedMps ?? 0;
-    const mistVeil = travel?.horizonMistVeil ?? 0;
+    const worldS = travel?.worldS ?? 1200;
+
+    // Determine whether we are actively morphing between two distinct biomes
+    const isPointToPoint =
+      travel != null &&
+      !travel.isContinuousCruise &&
+      travel.origin !== travel.destination &&
+      travel.phase !== 'idle' &&
+      travel.phase !== 'arrived';
+    const transT = isPointToPoint ? Math.max(0, Math.min(1, travel.transitionProgress)) : 0;
+    const frontX = isPointToPoint ? travel.transitionFrontX : 142;
+    const isTransitioning = isPointToPoint && transT > 0.002 && transT < 0.998;
+    const originEnv = travel?.origin ?? activeEnv;
+    const destEnv = travel?.destination ?? activeEnv;
+    const renderedPrimaryEnv = isPointToPoint ? (transT >= 0.5 ? destEnv : originEnv) : activeEnv;
+
+    const curveZFn = isTransitioning
+      ? (x: number) => blendRoadCurveZ(x, originEnv, destEnv, transT)
+      : (x: number) => roadCurveOffsetZ(x, renderedPrimaryEnv);
+    const heightFn = isTransitioning
+      ? (x: number, z: number) => {
+          const localW = smooth01((x - (frontX - 18)) / 36);
+          const yA = corridorTerrainHeight(x, z, originEnv);
+          const yB = corridorTerrainHeight(x, z, destEnv);
+          return yA + (yB - yA) * localW;
+        }
+      : (x: number, z: number) => corridorTerrainHeight(x, z, renderedPrimaryEnv);
+
+    // 0. Smooth weather damping so transitions between clear/rain/storm glide gradually
+    const weatherAlpha = dt > 0 ? 1 - Math.exp(-dt * 2.2) : 1;
+    smoothedRainIntensity += (activeRainIntensity - smoothedRainIntensity) * weatherAlpha;
+    const rCfgLive = getRainPresetConfig(activeRainPreset);
+    const targetWet = Math.max(rCfgLive.roadWetness, activeRainIntensity);
+    smoothedWetness += (targetWet - smoothedWetness) * weatherAlpha;
+    highwayMat.roughness = 0.72 - smoothedWetness * 0.48;
+    waterUniforms.uRain.value = smoothedRainIntensity;
+    rainMat.opacity = smoothedRainIntensity <= 0.02 ? 0 : 0.16 + smoothedRainIntensity * 0.42;
+    rainLines.visible = smoothedRainIntensity > 0.02;
 
     // 1. Scroll highway road texture in exact lockstep with roadside props
     tex.highwayRoadMap.offset.x = (scrollDist / (168 / ROAD_REPEAT_X)) % 1;
 
-    if (Math.abs(scrollDist - lastScrollApplied) > 0.001 || lastScrollApplied < 0) {
+    const sway = Math.sin(elapsed * 0.55) * 0.002 * (0.5 + windStrength);
+
+    const tunMetrics = computeTunnelMetrics(worldS);
+    const tunExcl = tunMetrics.isVisible
+      ? { minX: tunMetrics.entranceX - 6, maxX: tunMetrics.exitX + 6 }
+      : undefined;
+
+    if (isTransitioning) {
+      // Activate dual-biome spatial streaming with unified morphing terrain & highway (ZERO z-fighting!)
+      const pairSig = `${originEnv}->${destEnv}`;
+      const enteringTrans = !wasTransitioning || lastTransSig !== pairSig;
+      wasTransitioning = true;
+      lastTransSig = pairSig;
+
+      blendedTerrainMesh.visible = true;
+      blendedRoadMesh.visible = true;
+      mtnTerrain.visible = false;
+      lakeTerrain.visible = false;
+      countryTerrain.visible = false;
+      forestTerrain.visible = false;
+      cityGround.visible = false;
+      (Object.keys(roadMeshes) as EnvironmentPreset[]).forEach((k) => {
+        roadMeshes[k].visible = false;
+      });
+
+      const showMtn = originEnv === 'mountain' || destEnv === 'mountain';
+      const showLake = originEnv === 'lakeside' || destEnv === 'lakeside';
+      const showCountry = originEnv === 'countryside' || destEnv === 'countryside';
+      const showForest = originEnv === 'forest' || destEnv === 'forest';
+      const showCity = originEnv === 'city' || destEnv === 'city';
+      mountainGroup.visible = showMtn;
+      lakesideGroup.visible = showLake;
+      countryGroup.visible = showCountry;
+      forestGroup.visible = showForest;
+      cityGroup.visible = showCity;
+
+      // Update morphing terrain + highway curve
+      updateBlendedGeometry(originEnv, destEnv, transT, frontX, enteringTrans);
+
+      // Update origin & destination props simultaneously along the spatial wave `frontX`
+      const originFilter: SpatialTransitionFilter = { mode: 'origin', frontX, band: 28 };
+      const destFilter: SpatialTransitionFilter = { mode: 'dest', frontX, band: 28 };
+      updateSingleBiomeProps(scrollDist, originEnv, sway, curveZFn, heightFn, originFilter, tunExcl);
+      updateSingleBiomeProps(scrollDist, destEnv, sway, curveZFn, heightFn, destFilter, tunExcl);
+
+      // Guardrail posts & shrubs smoothly yield to city streetlamps along frontX
+      const hasNonCity = originEnv !== 'city' || destEnv !== 'city';
+      shrubInst.visible = hasNonCity;
+      postsInst.visible = hasNonCity;
+      reflInst.visible = hasNonCity;
+      if (hasNonCity) {
+        const postFilter =
+          originEnv === 'city' ? destFilter : destEnv === 'city' ? originFilter : undefined;
+        updateRoadsidePostsAndShrubs(scrollDist, curveZFn, heightFn, postFilter, tunExcl);
+      }
+
+      // Slide shimmering alpine lake smoothly from far horizon ahead (dest) or behind (origin)
+      if (showLake) {
+        const lakeW = destEnv === 'lakeside' ? transT : 1 - transT;
+        const slideX = destEnv === 'lakeside' ? 150 + (34 - 150) * lakeW : 34 + (-94 - 34) * (1 - lakeW);
+        const sinkY = (1 - smooth01(lakeW * 1.4)) * 0.65;
+        lakeMesh.position.set(slideX, ROAD_Y - 0.34 - sinkY, -32);
+      }
+
+      // Slide & elevate distant glowing city skyline smoothly on the windshield horizon
+      if (showCity) {
+        const cityW = destEnv === 'city' ? transT : 1 - transT;
+        const riseEase = smooth01(cityW * 1.15);
+        skyTowers.forEach((st) => {
+          st.mesh.visible = cityW > 0.04;
+          const xOffset = destEnv === 'city' ? (1 - riseEase) * 62 : -(1 - riseEase) * 48;
+          const yOffset = (1 - riseEase) * -st.h * 0.68;
+          st.mesh.position.set(st.baseX + xOffset, st.baseY + yOffset, st.z);
+        });
+        const baseLampOp = activeTime === 'day' ? 0.0 : activeTime === 'evening' ? 0.42 : 0.62;
+        const baseReflOp = activeTime === 'day' ? 0.0 : activeTime === 'evening' ? 0.22 : 0.28;
+        lampHaloMat.opacity = baseLampOp * smooth01(cityW * 1.3);
+        roadReflMat.opacity = baseReflOp * smooth01(cityW * 1.3);
+      }
+
+      // Gently fade mountain valley mist banks
+      if (showMtn) {
+        const mtnW = destEnv === 'mountain' ? transT : 1 - transT;
+        mistMat.opacity = 0.34 * mtnW;
+      }
+
+      trafficGroup.visible =
+        originEnv === 'city' ||
+        originEnv === 'mountain' ||
+        originEnv === 'countryside' ||
+        destEnv === 'city' ||
+        destEnv === 'mountain' ||
+        destEnv === 'countryside';
       lastScrollApplied = scrollDist;
-      updateBiomePropsScroll(scrollDist, activeEnv, elapsed);
+    } else {
+      if (wasTransitioning || renderedPrimaryEnv !== activeEnv) {
+        activeEnv = renderedPrimaryEnv;
+        resetStaticBiomeState(activeEnv);
+        const baseLampOp = activeTime === 'day' ? 0.0 : activeTime === 'evening' ? 0.42 : 0.62;
+        const baseReflOp = activeTime === 'day' ? 0.0 : activeTime === 'evening' ? 0.22 : 0.28;
+        lampHaloMat.opacity = baseLampOp;
+        roadReflMat.opacity = baseReflOp;
+        wasTransitioning = false;
+        lastTransSig = '';
+        updateBiomePropsScroll(scrollDist, activeEnv, elapsed, tunExcl);
+        lastScrollApplied = scrollDist;
+      } else if (Math.abs(scrollDist - lastScrollApplied) > 0.001 || lastScrollApplied < 0 || tunExcl) {
+        lastScrollApplied = scrollDist;
+        updateBiomePropsScroll(scrollDist, activeEnv, elapsed, tunExcl);
+      }
     }
 
-    // 2. Slow drifting mountain valley mist
+    // 1B. Update continuous zone landmarks & living road event actors (strictly aligned to blended road curve!)
+    const tunnelFactor = travel?.tunnelFactor ?? 0;
+    const evState = travel?.roadEvents;
+    const curveBlend = isTransitioning ? { origin: originEnv, dest: destEnv, weight: transT } : undefined;
+    worldLandmarks.updateFrame(dt, elapsed, worldS, scrollDist, ROAD_SURFACE_Y, activeTime, renderedPrimaryEnv, curveBlend, {
+      rainbowFactor: evState?.rainbowFactor ?? 0,
+      puddleFactor: evState?.puddleFactor ?? 0,
+      coastalFactor: evState?.coastalFactor ?? 0,
+      tunnelFactor,
+    });
+    livingActors.updateFrame(dt, elapsed, travel ?? null, ROAD_SURFACE_Y, activeTime, renderedPrimaryEnv, curveBlend);
+
+    // Automatically illuminate van headlights brightly inside mountain tunnel (even during daytime!)
+    const baseBeamOp = activeTime === 'day' ? 0.0 : activeTime === 'evening' ? 0.22 : 0.42;
+    headlightWashMat.opacity = Math.max(baseBeamOp, tunnelFactor * 0.56);
+
+    // 2. Slow drifting mountain valley mist (boosted naturally during mountain_fog_bank)
     if (mountainGroup.visible) {
+      const fogLift = Math.min(1.6, evState?.fogBoostFactor ?? 1);
+      mistMat.opacity = Math.min(0.62, 0.34 * fogLift);
       mistBanks.forEach((b, i) => {
         b.position.z = -24 + i * 9.5 + Math.sin(elapsed * 0.09 + i * 1.3) * 3.5;
       });
     }
 
-    // 3. Soft sunlit shafts in Forest biome
+    // 3. Soft sunlit shafts piercing canopy in Forest / Plantation biome
     if (forestGroup.visible) {
+      const forestW = isTransitioning ? (destEnv === 'forest' ? transT : 1 - transT) : 1;
+      const beamBoost = 1 + (evState?.sunbeamFactor ?? 0) * 1.25;
       const shaftAlpha =
-        activeTime === 'day'
-          ? Math.max(0, 0.11 * (1 - activeRainIntensity * 0.9))
+        (activeTime === 'day'
+          ? Math.max(0, 0.11 * beamBoost * (1 - activeRainIntensity * 0.9))
           : activeTime === 'evening'
-            ? Math.max(0, 0.08 * (1 - activeRainIntensity * 0.85))
-            : 0;
+            ? Math.max(0, 0.08 * beamBoost * (1 - activeRainIntensity * 0.85))
+            : 0) * forestW * (1 - tunnelFactor);
       sunShaftMat.opacity = shaftAlpha;
       sunShafts.forEach((s) => {
         s.visible = shaftAlpha > 0.005;
       });
     }
 
-    // 4. Shared animated traffic along the curved road ahead (relative to van travel speed!)
+    // 4. Sparse physically-integrated sedan traffic (0..2 cars here; ZERO elapsed*relSpeed teleportation!)
+    const clampedDt = Math.max(0, Math.min(0.1, Number.isFinite(dt) ? dt : 0));
+    const trafficEnvCity = renderedPrimaryEnv === 'city' || (isTransitioning && (originEnv === 'city' || destEnv === 'city'));
+    const maxCars = trafficEnvCity ? 2 : 1;
+    const isBlockedByEvent = Boolean(evState?.active && evState.active.requiresYield && !evState.active.cleared);
     if (trafficGroup.visible) {
-      const maxCars = activeEnv === 'city' ? cars.length : 2;
       cars.forEach((car, idx) => {
-        car.group.visible = idx < maxCars;
-        if (!car.group.visible) return;
-        const relSpeed = car.dir > 0 ? car.speed - speedMps * 0.45 : -(car.speed + speedMps * 0.65);
-        const span = 148;
-        let wx = ((car.phaseX + elapsed * relSpeed * 0.6) - CORRIDOR_MIN_X) % span;
-        if (wx < 0) wx += span;
-        wx += CORRIDOR_MIN_X;
-        // Keep traffic cars clear of the van's own cabin box!
-        if (wx > -3.6 && wx < 3.6 && Math.abs(car.laneOffset) < 2.1) {
-          wx += 8.0;
+        if (idx >= maxCars) {
+          car.active = false;
+          car.group.visible = false;
+          return;
         }
-        const wz = roadCurveOffsetZ(wx, activeEnv) + car.laneOffset;
-        const wzAhead = roadCurveOffsetZ(wx + 1.5, activeEnv) + car.laneOffset;
-        const roadAngle = Math.atan2(wzAhead - wz, 1.5);
-        car.group.position.set(wx, ROAD_SURFACE_Y, wz);
+        if (!car.active) {
+          car.group.visible = false;
+          car.cooldownSec -= clampedDt;
+          if (car.cooldownSec <= 0 && clampedDt > 0) {
+            car.active = true;
+            car.x = car.dir < 0 ? 128 + idx * 14 : -38; // Always spawn far off windshield/behind!
+            car.currentSpeed = car.cruiseSpeed;
+          }
+          return;
+        }
+
+        // Same-direction vehicles gently brake when a crossing herd/red light/rail gate blocks the road
+        const targetSpeed = isBlockedByEvent && car.dir > 0 ? 0 : car.cruiseSpeed;
+        car.currentSpeed += (targetSpeed - car.currentSpeed) * (1 - Math.exp(-clampedDt * 2.4));
+        car.x += (car.dir * car.currentSpeed - speedMps) * clampedDt;
+
+        if (car.x < -48 || car.x > 162) {
+          car.active = false;
+          car.group.visible = false;
+          car.cooldownSec = trafficEnvCity ? 12 + idx * 7 : 22 + idx * 14;
+          return;
+        }
+
+        const wz = curveZFn(car.x) + car.laneOffset;
+        const wzAhead = curveZFn(car.x + 2.0) + car.laneOffset;
+        const roadAngle = Math.atan2(wzAhead - wz, 2.0);
+        car.group.visible = true;
+        car.group.position.set(car.x, ROAD_SURFACE_Y, wz);
         car.group.rotation.y = (car.dir < 0 ? Math.PI : 0) - roadAngle;
       });
       if (cityGroup.visible) {
@@ -1252,10 +1723,15 @@ export function buildOutdoorWorlds(
           b.visible = blink;
         });
       }
+    } else {
+      cars.forEach((c) => {
+        c.group.visible = false;
+      });
     }
 
-    // 5. Full-wrap 3D rain streaks dynamically tilted toward windshield while driving
-    if (activeRainIntensity > 0.02) {
+    // 5. Full-wrap 3D rain streaks dynamically tilted toward windshield while driving (hidden strictly inside rock tunnel!)
+    rainLines.visible = smoothedRainIntensity > 0.02 && tunnelFactor < 0.48;
+    if (rainLines.visible && activeRainIntensity > 0.02) {
       const pos = rainGeo.attributes.position as THREE.BufferAttribute;
       const count = activeQuality === 'low' ? 180 : activeQuality === 'medium' ? 360 : MAX_RAIN;
       const fallSpeed = 7.5 + activeRainIntensity * 11.5;
@@ -1273,7 +1749,6 @@ export function buildOutdoorWorlds(
           x = -3 + Math.random() * 31;
           z = (Math.random() - 0.5) * 26;
         }
-        // Keep interior camper van strictly dry!
         if (x > -2.4 && x < 2.7 && Math.abs(z) < 1.38 && y < 2.15) {
           z += z >= 0 ? 1.8 : -1.8;
         }
@@ -1293,7 +1768,7 @@ export function buildOutdoorWorlds(
 
     // 6. Distant storm lightning
     let thunderDelayMs: number | null = null;
-    const isStorm = activeRainPreset === 'storm' && activeRainIntensity >= 0.85;
+    const isStorm = activeRainPreset === 'storm' && activeRainIntensity >= 0.85 && tunnelFactor < 0.5;
     if (isStorm && elapsed >= nextLightningAt) {
       rebuildLightningBolt();
       lightningFlash = 0.92;
@@ -1305,23 +1780,60 @@ export function buildOutdoorWorlds(
     } else {
       lightningFlash = 0;
     }
+    const distantFlash =
+      tunnelFactor < 0.48 ? Math.max(0, Math.min(1, evState?.distantFlashFactor ?? 0)) * 0.45 : 0;
+    const effectiveFlash = Math.max(lightningFlash, distantFlash);
     boltMat.opacity = lightningFlash;
     boltLine.visible = lightningFlash > 0.04;
-    skyUniforms.uFlash.value = lightningFlash;
-    waterUniforms.uFlash.value = lightningFlash;
+    skyUniforms.uFlash.value = effectiveFlash;
+    waterUniforms.uFlash.value = effectiveFlash;
 
-    const skyPalette = computeAtmospherePalette(activeEnv, activeTime, activeRainIntensity);
-    const effectiveFogDensity = skyPalette.baseFogDensity * 0.72 + mistVeil * 0.036;
+    const skyPalette = isTransitioning
+      ? lerpAtmospherePalette(
+          computeAtmospherePalette(originEnv, activeTime, smoothedRainIntensity),
+          computeAtmospherePalette(destEnv, activeTime, smoothedRainIntensity),
+          transT,
+        )
+      : computeAtmospherePalette(renderedPrimaryEnv, activeTime, smoothedRainIntensity);
+
+    // Subtle sunset warm amber glow enhancement during `sunset_glow` evening phenomenon
+    const sunsetBoost = Math.min(1, evState?.sunsetFactor ?? 0);
+    _sunCol.setHex(skyPalette.horizon);
+    if (activeTime === 'evening' && sunsetBoost > 0.05) {
+      _sunCol.lerp(_sunsetTint, sunsetBoost * 0.35);
+    }
+    _fogCol.setHex(skyPalette.fog);
+    if (tunnelFactor > 0.01) {
+      _fogCol.lerp(_tunnelFogTint, tunnelFactor * 0.9);
+    }
+
+    const cloudDarken = Math.max(0, Math.min(1, evState?.cloudDarkenFactor ?? 0));
+    skyUniforms.uZenith.value.setHex(skyPalette.zenith);
+    skyUniforms.uHorizon.value.copy(_sunCol);
+    skyUniforms.uCloudTint.value.setHex(skyPalette.cloudTint).multiplyScalar(1 - cloudDarken * 0.42);
+    skyUniforms.uSunColor.value.setHex(skyPalette.keyColor);
+    waterUniforms.uSkyZenith.value.setHex(skyPalette.zenith);
+    waterUniforms.uSkyHorizon.value.copy(_sunCol);
+    waterUniforms.uSunColor.value.setHex(skyPalette.keyColor);
+
+    const fogBoost = evState?.fogBoostFactor ?? 1;
+    const effectiveFogDensity = skyPalette.baseFogDensity * 0.62 * fogBoost + tunnelFactor * 0.008;
 
     return {
       lightningBoost: lightningFlash,
       thunderDelayMs,
-      skyPalette,
+      skyPalette: {
+        ...skyPalette,
+        fog: _fogCol.getHex(),
+      },
       effectiveFogDensity,
+      tunnelFactor,
     };
   }
 
   function dispose() {
+    livingActors.dispose();
+    worldLandmarks.dispose();
     root.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh || (obj as THREE.Line).isLine) {
         (obj as THREE.Mesh).geometry?.dispose();

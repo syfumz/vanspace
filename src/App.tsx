@@ -15,7 +15,16 @@ import type {
 import { computeEffectiveGain, computeYouTubeAudioTarget } from './shared/audioMixer';
 import { getRainPresetConfig, inferRainPresetFromIntensity, ENVIRONMENT_OPTIONS } from './shared/environment';
 import { getTravelStatusLabel, type TravelPhase } from './shared/travelEngine';
+import { getZoneDefinition, type WorldZoneId } from './shared/worldZones';
+import type { RoadEventType } from './shared/roadEvents';
 import { normalizeRoomCode, SEATS, STANDING_SPOT } from './shared/validation';
+import {
+  DEFAULT_CABIN_STATE,
+  getInteractablePrompt,
+  normalizeCabinState,
+  toggleCabinTarget,
+  type CabinInteractState,
+} from './shared/cabinInteractables';
 import {
   loadLocalProfile,
   loadPreferences,
@@ -47,13 +56,39 @@ import { CharacterEditor } from './components/CharacterEditor';
 import { HudDock } from './components/HudDock';
 import { ChatDrawer } from './components/ChatDrawer';
 import { MediaPanel } from './components/MediaPanel';
+import {
+  clampRelaxVolume,
+  createInitialRestModeState,
+  enterRelaxMode,
+  enterSleepMode,
+  exitRestMode,
+  type RelaxSoundscape,
+  type RestModeState,
+} from './shared/restMode';
 import { AtmospherePanel } from './components/AtmospherePanel';
+import { CampingPanel } from './components/CampingPanel';
+import { RestModePanel } from './components/RestModePanel';
 import { SettingsModal } from './components/SettingsModal';
+import {
+  beginParking,
+  beginReturnToTravel,
+  campingTimeToRoomTime,
+  createInitialCampingState,
+  exitCampingMode,
+  finishParking,
+  finishReturnToTravel,
+  getCampingActivityLabel,
+  getCampingLocation,
+  getCampingStatusBadge,
+  type CampingLocationId,
+  type CampingState,
+  type CampingTimePreset,
+} from './shared/camping';
 
 const DEFAULT_PUBLIC_ROOM = 'RAINY1';
 
 type TitleModal = 'none' | 'create' | 'join' | 'public' | 'character' | 'settings' | 'about';
-type ActivePanel = 'none' | 'chat' | 'media' | 'atmosphere' | 'character' | 'privacy';
+type ActivePanel = 'none' | 'chat' | 'media' | 'atmosphere' | 'rest' | 'camping' | 'character' | 'privacy';
 
 interface WebKitDocument extends Document {
   webkitFullscreenElement?: Element | null;
@@ -72,6 +107,12 @@ export default function App() {
   const [showSettingsInVan, setShowSettingsInVan] = useState(false);
   const [isFocusTv, setIsFocusTv] = useState(false);
   const [activePov, setActivePov] = useState<PovPresetId>('default');
+  const [restMode, setRestMode] = useState<RestModeState>(() => createInitialRestModeState());
+  const [camping, setCamping] = useState<CampingState>(() => createInitialCampingState());
+  const [parkTarget, setParkTarget] = useState<{ destination: EnvironmentPreset; nonce: number }>({
+    destination: prefs.environmentPreset,
+    nonce: 0,
+  });
   const [viewTrigger, setViewTrigger] = useState<{ target: PovPresetId; nonce: number }>({
     target: 'default',
     nonce: 0,
@@ -80,14 +121,27 @@ export default function App() {
     destination: prefs.environmentPreset,
     nonce: 0,
   });
+  const [continuousCruise, setContinuousCruise] = useState(false);
+  const [zoneJumpTarget, setZoneJumpTarget] = useState<{ zone: WorldZoneId; nonce: number }>({
+    zone: 'mountain',
+    nonce: 0,
+  });
+  const [roadEventTrigger, setRoadEventTrigger] = useState<{ event: RoadEventType; nonce: number }>({
+    event: 'none',
+    nonce: 0,
+  });
   const [travelStatus, setTravelStatus] = useState<{
     phase: TravelPhase;
     destination: EnvironmentPreset;
+    activeZone: WorldZoneId;
+    eventLabel: string;
     speedKmh: number;
     progress: number;
   }>({
     phase: 'idle',
     destination: prefs.environmentPreset,
+    activeZone: 'mountain',
+    eventLabel: '',
     speedKmh: 0,
     progress: 0,
   });
@@ -110,9 +164,31 @@ export default function App() {
   const [tvSeekNonce, setTvSeekNonce] = useState(0);
   const [tvSeekTarget, setTvSeekTarget] = useState(0);
 
+  // Persistent interactive cabin state (doors, windows, AC, fridge, cabinets, drawers, cup holder, TV power)
+  const [cabinState, setCabinState] = useState<CabinInteractState>(() => {
+    try {
+      const raw = localStorage.getItem('vanspace.cabinState.v1');
+      if (raw) return normalizeCabinState(JSON.parse(raw));
+    } catch {
+      // ignore storage errors
+    }
+    return normalizeCabinState(DEFAULT_CABIN_STATE);
+  });
+  const [selectedTarget, setSelectedTarget] = useState<InteractiveTarget | null>(null);
+  const [selectedUv, setSelectedUv] = useState<{ x: number; y: number } | undefined>(undefined);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('vanspace.cabinState.v1', JSON.stringify(cabinState));
+    } catch {
+      // ignore storage errors
+    }
+  }, [cabinState]);
+
   const audioRef = useRef<VanAudioEngine | null>(null);
   const tvOverlayRef = useRef<HTMLDivElement | null>(null);
   const seatCycleRef = useRef(0);
+  const departTimerRef = useRef<number | null>(null);
 
   if (!audioRef.current) {
     audioRef.current = new VanAudioEngine();
@@ -140,17 +216,52 @@ export default function App() {
   const handleChangeEnvironment = useCallback((environmentPreset: EnvironmentPreset) => {
     audioRef.current?.unlock();
     audioRef.current?.playSfx('button');
+    if (departTimerRef.current !== null) {
+      window.clearTimeout(departTimerRef.current);
+      departTimerRef.current = null;
+    }
+    setCamping((prev) => (prev.active ? exitCampingMode(prev) : prev));
+    setContinuousCruise(false);
     setPrefs((prev) => ({ ...prev, environmentPreset }));
     if (mode === 'playing') {
       setTravelTarget((prev) => ({ destination: environmentPreset, nonce: prev.nonce + 1 }));
     }
   }, [mode]);
 
+  const handleToggleContinuousCruise = useCallback(() => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('button');
+    if (departTimerRef.current !== null) {
+      window.clearTimeout(departTimerRef.current);
+      departTimerRef.current = null;
+    }
+    setCamping((prev) => (prev.active ? exitCampingMode(prev) : prev));
+    setContinuousCruise((prev) => !prev);
+  }, []);
+
+  const handleJumpToZone = useCallback((zone: WorldZoneId) => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('button');
+    setCamping((prev) => (prev.active ? exitCampingMode(prev) : prev));
+    const def = getZoneDefinition(zone);
+    setPrefs((prev) => ({ ...prev, environmentPreset: def.atmospherePreset }));
+    setZoneJumpTarget((prev) => ({ zone, nonce: prev.nonce + 1 }));
+  }, []);
+
+  const handleTriggerRoadEvent = useCallback((event: RoadEventType) => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('switch');
+    setContinuousCruise(true);
+    setRoadEventTrigger((prev) => ({ event, nonce: prev.nonce + 1 }));
+  }, []);
+
   const handleTravelUpdate = useCallback((snap: TravelStatusSnapshot) => {
     setTravelStatus((prev) => {
       if (
         prev.phase === snap.phase &&
         prev.destination === snap.destination &&
+        prev.activeZone === snap.activeZone &&
+        prev.eventLabel === snap.eventLabel &&
         prev.speedKmh === snap.speedKmh &&
         Math.abs(prev.progress - snap.progress) < 0.015
       ) {
@@ -159,6 +270,8 @@ export default function App() {
       return {
         phase: snap.phase,
         destination: snap.destination,
+        activeZone: snap.activeZone,
+        eventLabel: snap.eventLabel,
         speedKmh: snap.speedKmh,
         progress: snap.progress,
       };
@@ -198,6 +311,10 @@ export default function App() {
     });
     return () => {
       active = false;
+      if (departTimerRef.current !== null) {
+        window.clearTimeout(departTimerRef.current);
+        departTimerRef.current = null;
+      }
       audioRef.current?.dispose();
     };
   }, []);
@@ -219,6 +336,22 @@ export default function App() {
       audioRef.current?.setRadio(mp.room.radio.isPlaying, mp.room.radio.stationIndex);
     }
   }, [mp.room?.window.rainIntensity, mp.room?.timeOfDay, mp.room?.radio.isPlaying, mp.room?.radio.stationIndex]);
+
+  // Keep Sleep & Relax single-track procedural soundscape synced cleanly with master audio engine
+  useEffect(() => {
+    if (mode !== 'playing') {
+      audioRef.current?.setRelaxSound(false, restMode.relaxSoundscape, restMode.relaxVolume);
+      return;
+    }
+    audioRef.current?.setRelaxSound(restMode.relaxSoundsOn, restMode.relaxSoundscape, restMode.relaxVolume);
+  }, [mode, restMode.relaxSoundsOn, restMode.relaxSoundscape, restMode.relaxVolume]);
+
+  // Keep Camping location bed + campfire crackle strictly single-active and synced to master audio engine
+  useEffect(() => {
+    const active = mode === 'playing' && camping.active && camping.phase === 'parked';
+    const track = getCampingLocation(camping.locationId).audioTrack;
+    audioRef.current?.setCampingAudio(active, track, active && camping.campfireOn);
+  }, [mode, camping.active, camping.phase, camping.locationId, camping.campfireOn]);
 
   // Keep hidden video element fed for 3D TV screen-share WebGL VideoTexture
   useEffect(() => {
@@ -308,6 +441,10 @@ export default function App() {
           setActivePanel('none');
           return;
         }
+        if (selectedTarget !== null) {
+          setSelectedTarget(null);
+          return;
+        }
       }
 
       if (mode === 'title' && titleModal === 'none' && !inInput && (e.key === 'Enter' || e.key === ' ')) {
@@ -328,7 +465,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activePanel, enterRoom, mode, showSettingsInVan, titleModal]);
+  }, [activePanel, enterRoom, mode, selectedTarget, showSettingsInVan, titleModal]);
 
   // Fullscreen listener (standard + WebKit prefix)
   useEffect(() => {
@@ -384,12 +521,27 @@ export default function App() {
     setHudHidden(false);
     setActivePov('default');
     setIsFocusTv(false);
+    setRestMode(createInitialRestModeState());
+    if (departTimerRef.current !== null) {
+      window.clearTimeout(departTimerRef.current);
+      departTimerRef.current = null;
+    }
+    setCamping(createInitialCampingState());
+    setContinuousCruise(false);
     setViewTrigger({ target: 'default', nonce: 0 });
-    setTravelStatus({ phase: 'idle', destination: prefs.environmentPreset, speedKmh: 0, progress: 0 });
+    setTravelStatus({
+      phase: 'idle',
+      destination: prefs.environmentPreset,
+      activeZone: 'mountain',
+      eventLabel: '',
+      speedKmh: 0,
+      progress: 0,
+    });
     setYtStatus('idle');
     setYtErrorInfo(null);
     setYtMeta(null);
     setMediaImageEl(null);
+    setSelectedTarget(null);
     setMode('title');
   };
 
@@ -474,6 +626,232 @@ export default function App() {
 
   const displayedRoom = mode === 'playing' && mp.room ? mp.room : fallbackRoom;
 
+  const captureRestSnapshot = useCallback(() => ({
+    lamp: { ...displayedRoom.lamp },
+    table: { ...displayedRoom.table },
+    curtainOpen: displayedRoom.window.curtainOpen,
+    tvPowerOn: cabinState.tvPowerOn,
+  }), [displayedRoom.lamp, displayedRoom.table, displayedRoom.window.curtainOpen, cabinState.tvPowerOn]);
+
+  const handleExitRestMode = useCallback(() => {
+    audioRef.current?.playSfx('soft');
+    setRestMode((prev) => {
+      const { nextState, restoreSnapshot } = exitRestMode(prev);
+      if (restoreSnapshot) {
+        mp.updateLamp(restoreSnapshot.lamp);
+        mp.updateTable(restoreSnapshot.table);
+        setCabinState((c) => ({ ...c, tvPowerOn: restoreSnapshot.tvPowerOn }));
+      }
+      return nextState;
+    });
+  }, [mp.updateLamp, mp.updateTable]);
+
+  const handleToggleSleepMode = useCallback(() => {
+    audioRef.current?.unlock();
+    if (restMode.mode === 'sleep') {
+      handleExitRestMode();
+      return;
+    }
+    const snap = captureRestSnapshot();
+    audioRef.current?.playSfx('soft');
+    setRestMode((prev) =>
+      enterSleepMode(prev, snap, prefs.environmentPreset, displayedRoom.window.rainIntensity),
+    );
+    // Smoothly move camera to existing Bed POV (never teleports, preserves First-Person Look Only!)
+    handleSelectPov('bed');
+  }, [
+    restMode.mode,
+    handleExitRestMode,
+    captureRestSnapshot,
+    prefs.environmentPreset,
+    displayedRoom.window.rainIntensity,
+    handleSelectPov,
+  ]);
+
+  const handleToggleRelaxMode = useCallback(() => {
+    audioRef.current?.unlock();
+    if (restMode.mode === 'relax') {
+      handleExitRestMode();
+      return;
+    }
+    const snap = captureRestSnapshot();
+    audioRef.current?.playSfx('soft');
+    setRestMode((prev) =>
+      enterRelaxMode(prev, snap, prefs.environmentPreset, displayedRoom.window.rainIntensity),
+    );
+  }, [
+    restMode.mode,
+    handleExitRestMode,
+    captureRestSnapshot,
+    prefs.environmentPreset,
+    displayedRoom.window.rainIntensity,
+  ]);
+
+  const handleToggleAmbientLight = useCallback(() => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('switch');
+    setRestMode((prev) => ({ ...prev, ambientLightOn: !prev.ambientLightOn }));
+  }, []);
+
+  const handleToggleRelaxSounds = useCallback(() => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('switch');
+    setRestMode((prev) => ({ ...prev, relaxSoundsOn: !prev.relaxSoundsOn }));
+  }, []);
+
+  const handleSelectSoundscape = useCallback((track: RelaxSoundscape) => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('button');
+    setRestMode((prev) => ({
+      ...prev,
+      relaxSoundscape: track,
+      relaxSoundsOn: true,
+    }));
+  }, []);
+
+  const handleChangeRelaxVolume = useCallback((vol: number) => {
+    audioRef.current?.unlock();
+    const clamped = clampRelaxVolume(vol);
+    setRestMode((prev) => ({
+      ...prev,
+      relaxVolume: clamped,
+      relaxSoundsOn: clamped > 0 ? prev.relaxSoundsOn : false,
+    }));
+  }, []);
+
+  const handleEnterSleepFromMenu = useCallback(() => {
+    const snap = {
+      lamp: { ...fallbackRoom.lamp },
+      table: { ...fallbackRoom.table },
+      curtainOpen: fallbackRoom.window.curtainOpen,
+      tvPowerOn: cabinState.tvPowerOn,
+    };
+    enterRoom(DEFAULT_PUBLIC_ROOM, true);
+    setRestMode((prev) =>
+      enterSleepMode(prev, snap, prefs.environmentPreset, fallbackRoom.window.rainIntensity),
+    );
+    window.setTimeout(() => {
+      handleSelectPov('bed');
+      setActivePanel('rest');
+    }, 80);
+  }, [cabinState.tvPowerOn, enterRoom, fallbackRoom, handleSelectPov, prefs.environmentPreset]);
+
+  // Camping & Parking Mode handlers (decoupled from interior design, POV, and YouTube audio)
+  const handleSelectCampingLocation = useCallback(
+    (locationId: CampingLocationId) => {
+      audioRef.current?.unlock();
+      audioRef.current?.playSfx('button');
+      if (departTimerRef.current !== null) {
+        window.clearTimeout(departTimerRef.current);
+        departTimerRef.current = null;
+      }
+      const loc = getCampingLocation(locationId);
+      const nextTime = camping.active ? camping.timePreset : loc.defaultTimePreset;
+      setContinuousCruise(false);
+      setPrefs((prev) => ({ ...prev, environmentPreset: loc.environmentPreset }));
+      mp.updateTimeOfDay(campingTimeToRoomTime(nextTime));
+      setCamping((prev) => beginParking(prev, locationId, displayedRoom.timeOfDay));
+      setParkTarget((prev) => ({ destination: loc.environmentPreset, nonce: prev.nonce + 1 }));
+    },
+    [camping.active, camping.timePreset, displayedRoom.timeOfDay, mp.updateTimeOfDay],
+  );
+
+  const handleParkingArrived = useCallback(() => {
+    setCamping((prev) => {
+      if (!prev.active || prev.phase !== 'parking') return prev;
+      audioRef.current?.playSfx('engineStop');
+      return finishParking(prev);
+    });
+  }, []);
+
+  const handleSelectCampingTime = useCallback(
+    (preset: CampingTimePreset) => {
+      audioRef.current?.unlock();
+      audioRef.current?.playSfx('button');
+      setCamping((prev) => ({ ...prev, timePreset: preset }));
+      mp.updateTimeOfDay(campingTimeToRoomTime(preset));
+    },
+    [mp.updateTimeOfDay],
+  );
+
+  const handleToggleExteriorLights = useCallback(() => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('switch');
+    setCamping((prev) => ({ ...prev, exteriorLightsOn: !prev.exteriorLightsOn }));
+  }, []);
+
+  const handleToggleEngine = useCallback(() => {
+    audioRef.current?.unlock();
+    setCamping((prev) => {
+      const nextOn = !prev.engineOn;
+      audioRef.current?.playSfx(nextOn ? 'engineStart' : 'engineStop');
+      return { ...prev, engineOn: nextOn };
+    });
+  }, []);
+
+  const handleToggleCampingChairs = useCallback(() => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('campGear');
+    setCamping((prev) => ({ ...prev, campingChairsOpen: !prev.campingChairsOpen }));
+  }, []);
+
+  const handleToggleCampingTable = useCallback(() => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('campGear');
+    setCamping((prev) => ({ ...prev, campingTableOpen: !prev.campingTableOpen }));
+  }, []);
+
+  const handleToggleCampingLantern = useCallback(() => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('switch');
+    setCamping((prev) => ({ ...prev, campingLanternOn: !prev.campingLanternOn }));
+  }, []);
+
+  const handleToggleCampfire = useCallback(() => {
+    audioRef.current?.unlock();
+    setCamping((prev) => {
+      const next = !prev.campfireOn;
+      audioRef.current?.playSfx(next ? 'campfireIgnite' : 'soft');
+      return { ...prev, campfireOn: next };
+    });
+  }, []);
+
+  const handleToggleRelaxOutside = useCallback(() => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('soft');
+    setCamping((prev) => ({ ...prev, relaxingOutside: !prev.relaxingOutside }));
+  }, []);
+
+  const handleReturnToTravel = useCallback(() => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('engineStart');
+    if (departTimerRef.current !== null) {
+      window.clearTimeout(departTimerRef.current);
+    }
+    setCabinState((prev) => (prev.sideDoorOpen ? { ...prev, sideDoorOpen: false } : prev));
+    setCamping((prev) => beginReturnToTravel(prev));
+    departTimerRef.current = window.setTimeout(() => {
+      departTimerRef.current = null;
+      setCamping((prev) => finishReturnToTravel(prev));
+      setContinuousCruise(true);
+      setActivePanel('none');
+    }, 1400);
+  }, []);
+
+  const handleExitCamping = useCallback(() => {
+    audioRef.current?.unlock();
+    audioRef.current?.playSfx('soft');
+    if (departTimerRef.current !== null) {
+      window.clearTimeout(departTimerRef.current);
+      departTimerRef.current = null;
+    }
+    if (camping.savedTimeOfDay) {
+      mp.updateTimeOfDay(camping.savedTimeOfDay);
+    }
+    setCamping((prev) => exitCampingMode(prev));
+    setActivePanel('none');
+  }, [camping.savedTimeOfDay, mp.updateTimeOfDay]);
+
   const youPlayer = displayedRoom.players.find((p) => p.id === mp.youId) ?? null;
   const isHost = Boolean(youPlayer?.isHost || displayedRoom.hostId === mp.youId);
   const isSeated = (youPlayer?.seatIndex ?? -1) >= 0;
@@ -495,39 +873,106 @@ export default function App() {
     mp.movePlayer(seat.x, seat.y, seat.z, seat.rotationY, seat.index, 'sit');
   }, [isSeated, mp.movePlayer]);
 
-  // Interactive 3D object handler
-  const handleSceneInteract = useCallback((target: InteractiveTarget, uv?: { x: number; y: number }) => {
-    audioRef.current?.unlock();
-    if (target === 'tv') {
-      audioRef.current?.playSfx('soft');
-      setActivePanel('media');
-    } else if (target === 'radio') {
-      audioRef.current?.playSfx('switch');
-      if (canControlRadio) {
-        mp.updateRadio({ isPlaying: !displayedRoom.radio.isPlaying });
+  // Unified interactive 3D object handler (plays SFX strictly once per state change)
+  const handleSceneInteract = useCallback(
+    (target: InteractiveTarget, uv?: { x: number; y: number }) => {
+      audioRef.current?.unlock();
+      // Check pure cabin mechanisms first (doors, windows, AC, TV power, fridge, drawers, cabinets, glovebox, cup holder)
+      const res = toggleCabinTarget(cabinState, target);
+      if (res.changed) {
+        setCabinState(res.next);
+        if (res.sfx) audioRef.current?.playSfx(res.sfx);
+        return;
       }
-      setActivePanel('atmosphere');
-    } else if (target === 'lamp') {
-      audioRef.current?.playSfx('switch');
-      if (canControlAtmosphere) {
-        mp.updateLamp({ isOn: !displayedRoom.lamp.isOn });
+
+      if (target === 'radio') {
+        audioRef.current?.playSfx('switch');
+        if (canControlRadio) {
+          mp.updateRadio({ isPlaying: !displayedRoom.radio.isPlaying });
+        }
+      } else if (target === 'lamp') {
+        audioRef.current?.playSfx('switch');
+        if (canControlAtmosphere) {
+          mp.updateLamp({ isOn: !displayedRoom.lamp.isOn });
+        }
+      } else if (target === 'sofa') {
+        if (isSeated) toggleSit();
+        else toggleSit(seatCycleRef.current++ % 3);
+      } else if (target === 'passengerSeat') {
+        toggleSit(3);
+      } else if (target === 'driverSeat') {
+        toggleSit(4);
+      } else if (target === 'table') {
+        audioRef.current?.playSfx('mug');
+        mp.updateTable({
+          lanternOn: !displayedRoom.table.lanternOn,
+          mugSteam: !displayedRoom.table.mugSteam,
+        });
+      } else if (target === 'window' && uv) {
+        audioRef.current?.playSfx('wipe');
+        mp.wipeWindow(uv.x, uv.y, 0.1);
+      } else if (target === 'controlPanel') {
+        audioRef.current?.playSfx('button');
+        setActivePanel('atmosphere');
       }
-    } else if (target === 'sofa') {
-      if (isSeated) toggleSit();
-      else toggleSit(seatCycleRef.current++ % 3);
-    } else if (target === 'passengerSeat') {
-      toggleSit(3);
-    } else if (target === 'table') {
-      audioRef.current?.playSfx('mug');
-      mp.updateTable({
-        lanternOn: !displayedRoom.table.lanternOn,
-        mugSteam: !displayedRoom.table.mugSteam,
-      });
-    } else if (target === 'window' && uv) {
-      audioRef.current?.playSfx('wipe');
-      mp.wipeWindow(uv.x, uv.y, 0.1);
+    },
+    [
+      cabinState,
+      canControlAtmosphere,
+      canControlRadio,
+      displayedRoom.lamp.isOn,
+      displayedRoom.radio.isPlaying,
+      displayedRoom.table.lanternOn,
+      displayedRoom.table.mugSteam,
+      isSeated,
+      mp,
+      toggleSit,
+    ],
+  );
+
+  const handleSelectTarget = useCallback((target: InteractiveTarget | null, uv?: { x: number; y: number }) => {
+    setSelectedTarget(target);
+    setSelectedUv(uv);
+    if (target) {
+      audioRef.current?.unlock();
+      audioRef.current?.playSfx('button');
     }
-  }, [canControlAtmosphere, canControlRadio, displayedRoom.lamp.isOn, displayedRoom.radio.isPlaying, displayedRoom.table.lanternOn, displayedRoom.table.mugSteam, isSeated, mp, toggleSit]);
+  }, []);
+
+  const handlePromptAction = useCallback(
+    (target: InteractiveTarget, actionId: string) => {
+      if (actionId === 'openMedia') {
+        audioRef.current?.playSfx('soft');
+        setSelectedTarget(null);
+        setActivePanel('media');
+        return;
+      }
+      if (actionId === 'openAtmosphere') {
+        audioRef.current?.playSfx('soft');
+        setSelectedTarget(null);
+        setActivePanel('atmosphere');
+        return;
+      }
+      if (actionId === 'toggleLamp') {
+        handleSceneInteract('lamp');
+        return;
+      }
+      if (actionId === 'toggleAc') {
+        handleSceneInteract('ac');
+        return;
+      }
+      if (actionId === 'slideWindow') {
+        handleSceneInteract('leftWindow');
+        return;
+      }
+      if (actionId === 'wipe') {
+        handleSceneInteract('window', selectedUv ?? { x: 0.5, y: 0.5 });
+        return;
+      }
+      handleSceneInteract(target, selectedUv);
+    },
+    [handleSceneInteract, selectedUv],
+  );
 
   const handleSeekTv = useCallback((seconds: number) => {
     setTvSeekTarget(seconds);
@@ -559,8 +1004,20 @@ export default function App() {
   );
 
   const ytAudioTarget = useMemo(() => computeYouTubeAudioTarget(prefs.audio), [prefs.audio]);
-  const showYoutubePlayer = mode === 'playing' && displayedRoom.tv.mode === 'youtube' && Boolean(displayedRoom.tv.videoId);
+  const showYoutubePlayer =
+    mode === 'playing' && cabinState.tvPowerOn && displayedRoom.tv.mode === 'youtube' && Boolean(displayedRoom.tv.videoId);
   const tvInteractive = !showSettingsInVan && activePanel !== 'privacy' && activePanel !== 'character';
+
+  const activePrompt = useMemo(() => {
+    if (!selectedTarget || mode !== 'playing') return null;
+    return getInteractablePrompt(selectedTarget, cabinState, {
+      lamp: displayedRoom.lamp,
+      radio: displayedRoom.radio,
+      table: displayedRoom.table,
+      tv: displayedRoom.tv,
+      isSeated,
+    });
+  }, [cabinState, displayedRoom.lamp, displayedRoom.radio, displayedRoom.table, displayedRoom.tv, isSeated, mode, selectedTarget]);
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#14100e]">
@@ -571,6 +1028,9 @@ export default function App() {
         youId={mp.youId}
         viewTrigger={viewTrigger}
         travelTarget={travelTarget}
+        continuousCruise={continuousCruise}
+        zoneJumpTarget={zoneJumpTarget}
+        roadEventTrigger={roadEventTrigger}
         activePov={activePov}
         isFocusTv={isFocusTv}
         isTitleMode={mode === 'title'}
@@ -584,9 +1044,17 @@ export default function App() {
         screenVideoEl={screenVideoEl}
         mediaImageEl={mediaImageEl}
         tvOverlayRef={tvOverlayRef}
+        cabinState={cabinState}
+        restMode={restMode}
+        camping={camping}
+        parkTarget={parkTarget}
+        selectedTarget={selectedTarget}
         onThunder={handleThunder}
+        onTunnelFactor={(f) => audioRef.current?.setTunnelAcoustic(f)}
         onTravelUpdate={handleTravelUpdate}
+        onParkingArrived={handleParkingArrived}
         onManualLook={() => setIsFocusTv(false)}
+        onSelectTarget={handleSelectTarget}
         onInteract={handleSceneInteract}
         onWipeWindow={(uv) => mp.wipeWindow(uv.x, uv.y, 0.085)}
       />
@@ -640,11 +1108,24 @@ export default function App() {
         )}
       </div>
 
+      {/* Gentle soft twilight edge veil during Sleep Mode (keeps Bed POV & outside scenery visible) */}
+      <div
+        data-testid="sleep-mode-veil"
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-10 transition-opacity duration-[1400ms] ease-in-out"
+        style={{
+          opacity: mode === 'playing' && restMode.mode === 'sleep' ? 1 : 0,
+          background:
+            'radial-gradient(ellipse at center, rgba(16, 12, 10, 0.08) 28%, rgba(8, 6, 6, 0.56) 100%)',
+        }}
+      />
+
       {/* Title / Main Menu Overlay */}
       {mode === 'title' && (
         <MainMenu
           nickname={profile.nickname}
           onEnterVan={() => enterRoom(DEFAULT_PUBLIC_ROOM)}
+          onEnterSleepMode={handleEnterSleepFromMenu}
           onCreatePrivate={() => setTitleModal('create')}
           onJoinCode={() => setTitleModal('join')}
           onExplorePublic={() => setTitleModal('public')}
@@ -705,6 +1186,8 @@ export default function App() {
             unreadCount={mp.unreadCount}
             isFullscreen={isFullscreen}
             hudHidden={hudHidden}
+            restModeActive={restMode.mode !== 'off'}
+            campingActive={camping.active}
             activePanel={activePanel}
             onToggleHudHidden={() => setHudHidden((h) => !h)}
             onSelectPov={handleSelectPov}
@@ -770,7 +1253,12 @@ export default function App() {
               onTryAnotherVideo={handleTryAnotherVideo}
               onFocusTvCamera={handleFocusTv}
               onClose={() => setActivePanel('none')}
-              onUpdateTv={mp.updateTv}
+              onUpdateTv={(patch) => {
+                if (patch.mode && patch.mode !== 'idle' && !cabinState.tvPowerOn) {
+                  setCabinState((prev) => ({ ...prev, tvPowerOn: true }));
+                }
+                mp.updateTv(patch);
+              }}
               onSeekTv={handleSeekTv}
               onStartScreenShare={() => void mp.startScreenShare()}
               onStopScreenShare={mp.stopScreenShare}
@@ -786,6 +1274,8 @@ export default function App() {
               environmentPreset={prefs.environmentPreset}
               travelPhase={travelStatus.phase}
               travelDestination={travelStatus.destination}
+              activeZone={travelStatus.activeZone}
+              continuousCruise={continuousCruise}
               rainPreset={prefs.rainPreset}
               timeOfDay={displayedRoom.timeOfDay}
               lamp={displayedRoom.lamp}
@@ -798,6 +1288,9 @@ export default function App() {
               onClose={() => setActivePanel('none')}
               onChangeAudio={updateAudioPrefs}
               onChangeEnvironment={handleChangeEnvironment}
+              onToggleContinuousCruise={handleToggleContinuousCruise}
+              onJumpToZone={handleJumpToZone}
+              onTriggerRoadEvent={handleTriggerRoadEvent}
               onChangeRainPreset={handleChangeRainPreset}
               onUpdateTime={mp.updateTimeOfDay}
               onUpdateLamp={mp.updateLamp}
@@ -816,6 +1309,57 @@ export default function App() {
                 mp.updateWindow(patch);
               }}
               onUpdateTable={mp.updateTable}
+            />
+          )}
+
+          {activePanel === 'rest' && (
+            <RestModePanel
+              restMode={restMode}
+              masterMuted={prefs.audio.masterMuted || prefs.audio.muted || prefs.audio.master <= 0}
+              onToggleSleep={handleToggleSleepMode}
+              onToggleRelax={handleToggleRelaxMode}
+              onToggleAmbientLight={handleToggleAmbientLight}
+              onToggleRelaxSounds={handleToggleRelaxSounds}
+              onSelectSoundscape={handleSelectSoundscape}
+              onChangeVolume={handleChangeRelaxVolume}
+              onExitMode={handleExitRestMode}
+              onClose={() => setActivePanel('none')}
+            />
+          )}
+
+          {activePanel === 'camping' && (
+            <CampingPanel
+              camping={camping}
+              sideDoorOpen={cabinState.sideDoorOpen}
+              rightWindowOpen={cabinState.rightWindowOpen}
+              ambientLightOn={restMode.ambientLightOn}
+              onSelectLocation={handleSelectCampingLocation}
+              onSelectTime={handleSelectCampingTime}
+              onToggleExteriorLights={handleToggleExteriorLights}
+              onToggleEngine={handleToggleEngine}
+              onToggleSideDoor={() => handleSceneInteract('sideDoor')}
+              onToggleRightWindow={() => handleSceneInteract('rightWindow')}
+              onToggleAmbientLight={handleToggleAmbientLight}
+              onToggleChairs={handleToggleCampingChairs}
+              onToggleTable={handleToggleCampingTable}
+              onToggleLantern={handleToggleCampingLantern}
+              onToggleCampfire={handleToggleCampfire}
+              onToggleRelaxOutside={handleToggleRelaxOutside}
+              onOpenMusic={() => {
+                audioRef.current?.playSfx('button');
+                setActivePanel('media');
+              }}
+              onToggleRelaxMode={() => {
+                handleToggleRelaxMode();
+                setActivePanel('rest');
+              }}
+              onToggleSleepMode={() => {
+                handleToggleSleepMode();
+                setActivePanel('rest');
+              }}
+              onReturnToTravel={handleReturnToTravel}
+              onExitCamping={handleExitCamping}
+              onClose={() => setActivePanel('none')}
             />
           )}
 
@@ -853,6 +1397,25 @@ export default function App() {
           )}
 
           {/* Subtle active Focus TV indicator */}
+          {(travelStatus.phase !== 'idle' && (continuousCruise || travelStatus.eventLabel)) && (
+            <div
+              data-testid="living-road-badge"
+              className={`pointer-events-none fixed ${
+                !continuousCruise ? 'top-[106px] sm:top-16 left-1/2 -translate-x-1/2 sm:left-auto sm:translate-x-0' : 'top-14 sm:top-16'
+              } sm:right-4 z-20 flex flex-col items-center sm:items-end gap-0.5 px-2.5 py-1 rounded-md text-[11px] font-medium text-[#f6f0e8] whitespace-nowrap`}
+              style={{ backgroundColor: 'rgba(20, 16, 14, 0.86)', border: '1px solid rgba(246, 240, 232, 0.14)' }}
+            >
+              {continuousCruise && (
+                <span>
+                  {getZoneDefinition(travelStatus.activeZone).label} · {travelStatus.speedKmh} km/j
+                </span>
+              )}
+              {travelStatus.eventLabel && (
+                <span className="text-[10px] text-[#e8a468]">{travelStatus.eventLabel}</span>
+              )}
+            </div>
+          )}
+
           {isFocusTv && (
             <div
               data-testid="focus-tv-indicator"
@@ -867,8 +1430,28 @@ export default function App() {
             </div>
           )}
 
+          {/* Non-blocking Camping Status Badge (visible when parked/parking/departing and panel is closed) */}
+          {camping.active && activePanel !== 'camping' && !hudHidden && (
+            <button
+              type="button"
+              data-testid="camping-hud-badge"
+              onClick={() => setActivePanel('camping')}
+              className="fixed top-14 sm:top-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-lg text-[11px] font-medium text-[#f6f0e8] cursor-pointer whitespace-nowrap"
+              style={{
+                backgroundColor: 'rgba(22, 17, 14, 0.9)',
+                border: '1px solid rgba(232, 164, 104, 0.45)',
+              }}
+            >
+              <span className="font-mono text-[10px] font-semibold tracking-wide text-[#f0b47c]">
+                {getCampingStatusBadge(camping)}
+              </span>
+              <span aria-hidden="true" className="text-[#9c8c7c]">·</span>
+              <span>{getCampingActivityLabel(camping)}</span>
+            </button>
+          )}
+
           {/* Non-blocking Road-Trip Travel HUD Badge (static indicator, zero pulsing dots) */}
-          {travelStatus.phase !== 'idle' && (
+          {travelStatus.phase !== 'idle' && !continuousCruise && !camping.active && (
             <div
               data-testid="travel-hud-badge"
               className="pointer-events-none fixed top-14 sm:top-4 left-1/2 -translate-x-1/2 z-30 flex flex-col gap-1.5 px-3.5 py-2 rounded-lg text-[11px] sm:text-xs font-medium text-[#f6f0e8] min-w-[210px] max-w-[88vw]"
@@ -892,6 +1475,48 @@ export default function App() {
                   className="h-full bg-[#e8a468] transition-[width] duration-150 ease-linear"
                   style={{ width: `${Math.round(Math.min(1, Math.max(0, travelStatus.progress)) * 100)}%` }}
                 />
+              </div>
+            </div>
+          )}
+
+          {/* Compact Floating Selection Action Prompt for clicked/tapped 3D camper van objects */}
+          {activePrompt && activePanel === 'none' && !showSettingsInVan && (
+            <div
+              data-testid="interact-prompt"
+              className="fixed bottom-28 sm:bottom-24 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs text-[#f6f0e8] max-w-[92vw]"
+              style={{
+                backgroundColor: 'rgba(20, 16, 14, 0.92)',
+                border: '1px solid rgba(232, 164, 104, 0.45)',
+              }}
+            >
+              <div className="flex flex-col leading-tight pr-1">
+                <span className="font-semibold text-[12px] text-[#f6f0e8]">{activePrompt.title}</span>
+                <span className="text-[10px] text-[#c7b7a5]">{activePrompt.status}</span>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap justify-center">
+                {activePrompt.actions.map((act) => (
+                  <button
+                    key={act.id}
+                    type="button"
+                    data-testid={`interact-action-${act.id}`}
+                    onClick={() => handlePromptAction(activePrompt.target, act.id)}
+                    className={
+                      act.primary
+                        ? 'px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-md text-[12px] sm:text-[11px] font-medium bg-[#d98a4e] text-[#17120e] hover:bg-[#e8a468] cursor-pointer whitespace-nowrap'
+                        : 'px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-md text-[12px] sm:text-[11px] font-medium bg-[#2e2520] text-[#f2e8dc] border border-[#f6f0e8]/15 hover:bg-[#3d312a] cursor-pointer whitespace-nowrap'
+                    }
+                  >
+                    {act.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  aria-label="Tutup panel objek"
+                  onClick={() => setSelectedTarget(null)}
+                  className="p-1.5 sm:p-1 text-[#9c8c7c] hover:text-[#f6f0e8] cursor-pointer"
+                >
+                  <X className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                </button>
               </div>
             </div>
           )}

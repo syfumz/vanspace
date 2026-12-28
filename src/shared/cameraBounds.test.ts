@@ -154,3 +154,35 @@ test('Bed POV is lower with upward ceiling pitch limit and TV View faces Smart T
   assert.ok(Math.abs(shortestAngleDelta(tv.yaw, expectedTv.yaw)) < 1e-4);
   assert.ok(Math.abs(tv.pitch - expectedTv.pitch) < 1e-4);
 });
+
+test('Seat POV can smoothly pan to view the entire Smart TV without hitting yaw or pitch limits', () => {
+  const seat = getSafePovState('seat');
+  assert.ok(Math.abs(seat.position.x - 1.52) < 1e-4);
+  assert.ok(Math.abs(seat.position.z - -0.34) < 1e-4);
+
+  const targets = [
+    TV_FOCUS_TARGET,
+    { x: -0.82, y: TV_FOCUS_TARGET.y, z: TV_FOCUS_TARGET.z }, // rear edge of TV screen
+    { x: 0.46, y: TV_FOCUS_TARGET.y, z: TV_FOCUS_TARGET.z },  // front edge of TV screen
+  ];
+  for (const pt of targets) {
+    const look = computeLookAngles(seat.position, pt);
+    const clamped = clampLookAngles(
+      look.yaw,
+      look.pitch,
+      seat.centerYaw,
+      seat.yawOffsetLimit,
+      seat.pitchMin,
+      seat.pitchMax,
+    );
+    assert.ok(
+      Math.abs(shortestAngleDelta(look.yaw, clamped.yaw)) < 1e-4,
+      `Expected TV point ${JSON.stringify(pt)} to be reachable from Seat POV (delta=${shortestAngleDelta(seat.centerYaw, look.yaw)}, limit=${seat.yawOffsetLimit})`,
+    );
+    assert.ok(
+      Math.abs(look.pitch - clamped.pitch) < 1e-4,
+      `Expected TV point pitch ${look.pitch} to stay inside [${seat.pitchMin}, ${seat.pitchMax}]`,
+    );
+  }
+});
+

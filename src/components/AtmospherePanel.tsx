@@ -11,6 +11,8 @@ import type {
 } from '../shared/types';
 import { ENVIRONMENT_OPTIONS, RAIN_PRESETS } from '../shared/environment';
 import { getTravelStatusLabel, type TravelPhase } from '../shared/travelEngine';
+import { WORLD_ZONES, type WorldZoneId } from '../shared/worldZones';
+import type { RoadEventType } from '../shared/roadEvents';
 import { RADIO_STATIONS } from '../shared/validation';
 
 const ENV_ICONS: Record<EnvironmentPreset, typeof Mountain> = {
@@ -25,6 +27,8 @@ interface AtmospherePanelProps {
   environmentPreset: EnvironmentPreset;
   travelPhase?: TravelPhase;
   travelDestination?: EnvironmentPreset;
+  activeZone?: WorldZoneId;
+  continuousCruise?: boolean;
   rainPreset: RainPreset;
   timeOfDay: TimeOfDay;
   lamp: LampState;
@@ -37,6 +41,9 @@ interface AtmospherePanelProps {
   onClose: () => void;
   onChangeAudio: (patch: Partial<AudioSettings>) => void;
   onChangeEnvironment: (env: EnvironmentPreset) => void;
+  onToggleContinuousCruise?: () => void;
+  onJumpToZone?: (zone: WorldZoneId) => void;
+  onTriggerRoadEvent?: (ev: RoadEventType) => void;
   onChangeRainPreset: (preset: RainPreset) => void;
   onUpdateTime: (t: TimeOfDay) => void;
   onUpdateLamp: (patch: Partial<LampState>) => void;
@@ -49,6 +56,8 @@ export function AtmospherePanel({
   environmentPreset,
   travelPhase = 'idle',
   travelDestination,
+  activeZone,
+  continuousCruise = false,
   rainPreset,
   timeOfDay,
   lamp,
@@ -61,6 +70,9 @@ export function AtmospherePanel({
   onClose,
   onChangeAudio,
   onChangeEnvironment,
+  onToggleContinuousCruise,
+  onJumpToZone,
+  onTriggerRoadEvent,
   onChangeRainPreset,
   onUpdateTime,
   onUpdateLamp,
@@ -194,6 +206,67 @@ export function AtmospherePanel({
               );
             })}
           </div>
+          {onToggleContinuousCruise && (
+            <div className="pt-2.5 flex flex-col gap-2 border-t border-[#f6f0e8]/8">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-[#cbbdad]">Perjalanan Berkelanjutan (6 Zona)</span>
+                <button
+                  type="button"
+                  data-testid="continuous-cruise-btn"
+                  onClick={onToggleContinuousCruise}
+                  className={`min-h-[28px] px-2.5 rounded-md text-[11px] font-semibold cursor-pointer transition-colors ${
+                    continuousCruise
+                      ? 'bg-[#b85a44] hover:bg-[#c96a54] text-[#f6f0e8]'
+                      : 'bg-[#d98a4e] hover:bg-[#e89a5e] text-[#14100e]'
+                  }`}
+                >
+                  {continuousCruise ? 'Berhenti' : 'Mulai Jelajah'}
+                </button>
+              </div>
+              {onJumpToZone && (
+                <div className="grid grid-cols-3 gap-1">
+                  {WORLD_ZONES.map((z) => {
+                    const isHere = activeZone === z.id;
+                    return (
+                      <button
+                        key={z.id}
+                        type="button"
+                        data-testid={`zone-btn-${z.id}`}
+                        onClick={() => onJumpToZone(z.id)}
+                        className={`min-h-[28px] px-1.5 rounded-md border text-[10px] font-medium cursor-pointer transition-colors ${
+                          isHere
+                            ? 'bg-[#2c221b] border-[#d98a4e]/75 text-[#f6f0e8]'
+                            : 'bg-[#211b17] border-[#f6f0e8]/8 text-[#a89886] hover:text-[#f6f0e8]'
+                        }`}
+                      >
+                        {z.shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {onTriggerRoadEvent && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="event-btn-cows"
+                    onClick={() => onTriggerRoadEvent('cow_crossing')}
+                    className="flex-1 min-h-[26px] rounded-md bg-[#211b17] border border-[#f6f0e8]/10 text-[10px] text-[#cbbdad] hover:text-[#f6f0e8] cursor-pointer"
+                  >
+                    Uji Sapi Menyeberang
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="event-btn-roadwork"
+                    onClick={() => onTriggerRoadEvent('road_work')}
+                    className="flex-1 min-h-[26px] rounded-md bg-[#211b17] border border-[#f6f0e8]/10 text-[10px] text-[#cbbdad] hover:text-[#f6f0e8] cursor-pointer"
+                  >
+                    Uji Perbaikan Jalan
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </section>
 
         {/* Time of day */}

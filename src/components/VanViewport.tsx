@@ -10,6 +10,8 @@ import type {
   RoomState,
 } from '../shared/types';
 import { buildVanScene, type VanSceneController } from '../three/buildVanScene';
+import type { RestModeState } from '../shared/restMode';
+import type { CampingState } from '../shared/camping';
 import { buildCharacter, type CharacterRig } from '../three/buildCharacter';
 import { computeQuadMatrix3d } from '../shared/homography';
 import {
@@ -26,16 +28,29 @@ import {
   applyHomography,
   computeScreenToTvHomography,
   convexHull2D,
+  filterSafeTvOccluderPoints,
+  isCameraInsideOrGrazingBox,
   polygonMayOverlapRect,
   type Point2D,
+  type ProjectedCornerSample,
 } from '../shared/tvOcclusion';
 import {
+  brakeToPark,
   createInitialTravelState,
+  jumpToZone,
+  setContinuousCruise,
   startTravel,
   stepTravelState,
+  triggerRoadEvent,
   type TravelPhase,
   type TravelState,
 } from '../shared/travelEngine';
+import type { WorldZoneId } from '../shared/worldZones';
+import type { RoadEventType } from '../shared/roadEvents';
+import {
+  getShortInteractLabel,
+  type CabinInteractState,
+} from '../shared/cabinInteractables';
 
 export const TV_OVERLAY_WIDTH = 640;
 export const TV_OVERLAY_HEIGHT = 360;
@@ -50,10 +65,24 @@ export interface TravelTarget {
   nonce: number;
 }
 
+export interface ZoneJumpTarget {
+  zone: WorldZoneId;
+  nonce: number;
+}
+
+export interface RoadEventTrigger {
+  event: RoadEventType;
+  nonce: number;
+}
+
 export interface TravelStatusSnapshot {
   phase: TravelPhase;
   destination: EnvironmentPreset;
   activeBiome: EnvironmentPreset;
+  activeZone: WorldZoneId;
+  worldS: number;
+  isContinuousCruise: boolean;
+  eventLabel: string;
   speedKmh: number;
   progress: number;
 }
@@ -64,6 +93,9 @@ export interface VanViewportProps {
   youId: string;
   viewTrigger: ViewTrigger;
   travelTarget: TravelTarget;
+  continuousCruise?: boolean;
+  zoneJumpTarget?: ZoneJumpTarget;
+  roadEventTrigger?: RoadEventTrigger;
   activePov: PovPresetId;
   isFocusTv: boolean;
   isTitleMode: boolean;
@@ -77,9 +109,17 @@ export interface VanViewportProps {
   screenVideoEl: HTMLVideoElement | null;
   mediaImageEl: HTMLImageElement | null;
   tvOverlayRef?: React.RefObject<HTMLDivElement | null>;
+  cabinState?: CabinInteractState;
+  restMode?: RestModeState;
+  camping?: CampingState;
+  parkTarget?: { destination: EnvironmentPreset; nonce: number };
+  selectedTarget?: InteractiveTarget | null;
   onThunder?: (delayMs: number) => void;
+  onTunnelFactor?: (factor: number) => void;
   onTravelUpdate?: (snapshot: TravelStatusSnapshot) => void;
+  onParkingArrived?: () => void;
   onManualLook?: () => void;
+  onSelectTarget?: (target: InteractiveTarget | null, uv?: { x: number; y: number }) => void;
   onInteract: (target: InteractiveTarget, uv?: { x: number; y: number }) => void;
   onWipeWindow: (uv: { x: number; y: number }) => void;
 }
@@ -185,6 +225,44 @@ export function VanViewport(props: VanViewportProps) {
     }
   }, [props.travelTarget.nonce, props.travelTarget.destination]);
 
+  const lastCruiseRef = useRef<boolean>(Boolean(props.continuousCruise));
+  useEffect(() => {
+    const nextCruise = Boolean(props.continuousCruise);
+    if (nextCruise !== lastCruiseRef.current) {
+      lastCruiseRef.current = nextCruise;
+      travelRef.current = setContinuousCruise(travelRef.current, nextCruise);
+    }
+  }, [props.continuousCruise]);
+
+  const lastZoneJumpNonceRef = useRef<number>(props.zoneJumpTarget?.nonce ?? 0);
+  useEffect(() => {
+    const zj = props.zoneJumpTarget;
+    if (zj && zj.nonce !== lastZoneJumpNonceRef.current) {
+      lastZoneJumpNonceRef.current = zj.nonce;
+      travelRef.current = jumpToZone(travelRef.current, zj.zone);
+    }
+  }, [props.zoneJumpTarget?.nonce, props.zoneJumpTarget?.zone]);
+
+  const lastEventNonceRef = useRef<number>(props.roadEventTrigger?.nonce ?? 0);
+  useEffect(() => {
+    const ev = props.roadEventTrigger;
+    if (ev && ev.nonce !== lastEventNonceRef.current) {
+      lastEventNonceRef.current = ev.nonce;
+      travelRef.current = triggerRoadEvent(travelRef.current, ev.event);
+    }
+  }, [props.roadEventTrigger?.nonce, props.roadEventTrigger?.event]);
+
+  const lastParkNonceRef = useRef<number>(props.parkTarget?.nonce ?? 0);
+  const parkingPendingRef = useRef<boolean>(false);
+  useEffect(() => {
+    const pt = props.parkTarget;
+    if (pt && pt.nonce !== lastParkNonceRef.current) {
+      lastParkNonceRef.current = pt.nonce;
+      travelRef.current = brakeToPark(travelRef.current, pt.destination);
+      parkingPendingRef.current = true;
+    }
+  }, [props.parkTarget?.nonce, props.parkTarget?.destination]);
+
   useEffect(() => {
     const mount = mountRef.current;
     if (!mount) return;
@@ -241,7 +319,7 @@ export function VanViewport(props: VanViewportProps) {
       56,
       (mount.clientWidth || window.innerWidth) / Math.max(1, mount.clientHeight || window.innerHeight),
       0.08,
-      140,
+      210,
     );
     camera.rotation.order = 'YXZ';
 
@@ -451,16 +529,27 @@ export function VanViewport(props: VanViewportProps) {
         if (hits.length > 0) {
           const tag = hits[0].object.userData.interactive as InteractiveTarget;
           const uv = hits[0].uv ? { x: hits[0].uv.x, y: hits[0].uv.y } : undefined;
-          propsRef.current.onInteract(tag, uv);
+          if (propsRef.current.onSelectTarget) {
+            propsRef.current.onSelectTarget(tag, uv);
+          } else {
+            propsRef.current.onInteract(tag, uv);
+          }
+        } else {
+          propsRef.current.onSelectTarget?.(null);
         }
       }
+    };
+
+    const onPointerCancel = (e: PointerEvent) => {
+      endPointer(e);
+      canvas.style.cursor = 'grab';
     };
 
     window.addEventListener('keydown', onKeyDown);
     canvas.addEventListener('pointerdown', onPointerDown);
     canvas.addEventListener('pointermove', onPointerMove);
     canvas.addEventListener('pointerup', onPointerUp);
-    canvas.addEventListener('pointercancel', onPointerUp);
+    canvas.addEventListener('pointercancel', onPointerCancel);
 
     // ResizeObserver for crisp full-bleed responsive rendering
     const resize = () => {
@@ -487,6 +576,9 @@ export function VanViewport(props: VanViewportProps) {
     let wasTitleMode = propsRef.current.isTitleMode;
     let lastTravelReportAt = 0;
     let lastReportedPhase: TravelPhase = 'idle';
+    let recentRainTimer = 0;
+    let lastTunnelReported = -1;
+    let lastDatasetAt = 0;
     let lastReportedBiome: EnvironmentPreset = travelRef.current.activeBiome;
 
     function afterDraw(cb: () => void) {
@@ -522,10 +614,26 @@ export function VanViewport(props: VanViewportProps) {
         applyQuality(p.quality);
       }
 
-      // Sync room scene state (uses travel activeBiome so midpoint biome handoff renders smoothly)
+      // Sync room scene state (outdoorWorlds handles continuous dual-biome transitions every frame without snapping)
       if (p.room) {
-        const renderedEnv = p.isTitleMode ? p.environmentPreset : travelRef.current.activeBiome;
-        const sig = `${renderedEnv}|${p.rainPreset}|${p.room.timeOfDay}|${p.room.lamp.isOn}|${p.room.lamp.intensity}|${p.room.lamp.warmth}|${p.room.radio.isPlaying}|${p.room.radio.stationIndex}|${p.room.window.fogLevel}|${p.room.window.rainIntensity}|${p.room.window.curtainOpen}|${p.room.window.wipeSeed}|${p.room.window.clearedPatches.length}|${p.room.table.lanternOn}|${p.room.table.mugSteam}|${p.room.tv.mode}|${p.room.tv.videoId}|${p.room.tv.isPlaying}|${p.room.tv.volume}|${p.room.tv.activeMediaId}|${p.room.tv.activeMediaPage}|${p.screenVideoEl?.readyState ?? 0}|${p.mediaImageEl?.src ?? ''}`;
+        const trv = travelRef.current;
+        const isMidPointTrip =
+          !p.isTitleMode &&
+          !trv.isContinuousCruise &&
+          trv.origin !== trv.destination &&
+          (trv.phase === 'departing' || trv.phase === 'cruising' || trv.phase === 'approaching');
+        const renderedEnv = p.isTitleMode ? p.environmentPreset : isMidPointTrip ? trv.origin : trv.activeBiome;
+        const cabin = p.cabinState;
+        const cabinSig = cabin
+          ? `${cabin.sideDoorOpen}|${cabin.leftWindowOpen}|${cabin.rightWindowOpen}|${cabin.cabWindowOpen}|${cabin.acOn}|${cabin.tvPowerOn}|${cabin.fridgeOpen}|${cabin.consoleDoorsOpen}|${cabin.overheadDoorsOpen.join('')}|${cabin.sofaDrawersOpen.join('')}|${cabin.gloveboxOpen}|${cabin.cupPlaced}|${p.selectedTarget ?? ''}`
+          : '';
+        const restSig = p.restMode
+          ? `${p.restMode.mode}|${p.restMode.ambientLightOn}|${p.restMode.relaxSoundsOn}|${p.restMode.relaxSoundscape}`
+          : '';
+        const campSig = p.camping
+          ? `${p.camping.active}|${p.camping.phase}|${p.camping.locationId}|${p.camping.timePreset}|${p.camping.exteriorLightsOn}|${p.camping.engineOn}|${p.camping.campingChairsOpen}|${p.camping.campingTableOpen}|${p.camping.campingLanternOn}|${p.camping.campfireOn}|${p.camping.relaxingOutside}`
+          : '';
+        const sig = `${renderedEnv}|${p.rainPreset}|${p.room.timeOfDay}|${p.room.lamp.isOn}|${p.room.lamp.intensity}|${p.room.lamp.warmth}|${p.room.radio.isPlaying}|${p.room.radio.stationIndex}|${p.room.window.fogLevel}|${p.room.window.rainIntensity}|${p.room.window.curtainOpen}|${p.room.window.wipeSeed}|${p.room.window.clearedPatches.length}|${p.room.table.lanternOn}|${p.room.table.mugSteam}|${p.room.tv.mode}|${p.room.tv.videoId}|${p.room.tv.isPlaying}|${p.room.tv.volume}|${p.room.tv.activeMediaId}|${p.room.tv.activeMediaPage}|${p.screenVideoEl?.readyState ?? 0}|${p.mediaImageEl?.src ?? ''}|${cabinSig}|${restSig}|${campSig}`;
         if (sig !== lastSceneStateSig) {
           lastSceneStateSig = sig;
           vanCtrl.updateState({
@@ -537,6 +645,10 @@ export function VanViewport(props: VanViewportProps) {
             window: p.room.window,
             table: p.room.table,
             tv: p.room.tv,
+            cabin: p.cabinState,
+            restMode: p.restMode,
+            camping: p.camping,
+            selectedTarget: p.selectedTarget ?? null,
             screenVideoEl: p.screenVideoEl,
             mediaImageEl: p.mediaImageEl,
           });
@@ -592,11 +704,22 @@ export function VanViewport(props: VanViewportProps) {
       vh: number,
       nowMs: number,
       youId: string,
+      activePov: PovPresetId,
+      forceRebuild: boolean,
     ) {
+      const clearHiddenMask = () => {
+        if (lastMaskState !== 'none') {
+          lastMaskState = 'none';
+          overlayEl.style.maskImage = 'none';
+          (overlayEl.style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage = 'none';
+        }
+      };
+
       const proj = vanCtrl.getTvScreenProjection(camera, vw, vh);
       if (!proj.visible) {
         overlayEl.style.visibility = 'hidden';
         overlayEl.style.opacity = '0';
+        clearHiddenMask();
         return;
       }
 
@@ -604,6 +727,7 @@ export function VanViewport(props: VanViewportProps) {
       if (!matrix) {
         overlayEl.style.visibility = 'hidden';
         overlayEl.style.opacity = '0';
+        clearHiddenMask();
         return;
       }
 
@@ -611,7 +735,8 @@ export function VanViewport(props: VanViewportProps) {
       const invH = computeScreenToTvHomography(proj.corners, TV_OVERLAY_WIDTH, TV_OVERLAY_HEIGHT);
       let occludedCount = 0;
 
-      if (maskCtx && invH && nowMs - lastMaskBuildAt > (isSoftwareGl ? 120 : 32)) {
+      const maskThrottleMs = isSoftwareGl ? 120 : 32;
+      if (maskCtx && invH && (forceRebuild || lastMaskState === 'hidden' || nowMs - lastMaskBuildAt > maskThrottleMs)) {
         lastMaskBuildAt = nowMs;
         _tvNormalV.set(proj.normal.x, proj.normal.y, proj.normal.z);
         _tvCenterV.set(proj.center.x, proj.center.y, proj.center.z);
@@ -621,8 +746,12 @@ export function VanViewport(props: VanViewportProps) {
 
         const testOccluder = (obj: THREE.Object3D) => {
           if (!obj.visible) return;
+          // Never let the captain seat the viewer is currently sitting in occlude their TV view
+          if (activePov === 'seat' && obj.userData.occluderSeat === 'passenger') return;
           _occBox.setFromObject(obj);
           if (_occBox.isEmpty()) return;
+          // Skip geometry enclosing or grazing the camera lens so near-plane clipping cannot blanket the TV
+          if (isCameraInsideOrGrazingBox(camera.position, _occBox.min, _occBox.max, 0.14)) return;
 
           // Quick reject: skip boxes completely behind the TV plane or farther than the TV from camera
           let closerInFront = false;
@@ -630,7 +759,7 @@ export function VanViewport(props: VanViewportProps) {
           const ys = [_occBox.min.y, _occBox.max.y];
           const zs = [_occBox.min.z, _occBox.max.z];
 
-          const tvPts: Point2D[] = [];
+          const cornerSamples: ProjectedCornerSample[] = [];
           for (let ix = 0; ix < 2; ix++) {
             for (let iy = 0; iy < 2; iy++) {
               for (let iz = 0; iz < 2; iz++) {
@@ -642,18 +771,20 @@ export function VanViewport(props: VanViewportProps) {
                   closerInFront = true;
                 }
                 _occCamSpace.copy(_occCorner).applyMatrix4(camera.matrixWorldInverse);
-                if (_occCamSpace.z >= -0.15) continue;
+                if (_occCamSpace.z >= -0.25) continue;
                 _occCorner.project(camera);
                 if (!Number.isFinite(_occCorner.x) || !Number.isFinite(_occCorner.y)) continue;
                 const sx = (_occCorner.x + 1) * 0.5 * vw;
                 const sy = (1 - _occCorner.y) * 0.5 * vh;
                 const uv = applyHomography(invH, { x: sx, y: sy });
-                if (uv) tvPts.push(uv);
+                if (uv) cornerSamples.push({ uv, camZ: _occCamSpace.z });
               }
             }
           }
 
-          if (!closerInFront || tvPts.length < 3) return;
+          if (!closerInFront) return;
+          const tvPts = filterSafeTvOccluderPoints(cornerSamples, TV_OVERLAY_WIDTH, TV_OVERLAY_HEIGHT, 0.25, 2.0);
+          if (tvPts.length < 3) return;
           const hull = convexHull2D(tvPts);
           if (polygonMayOverlapRect(hull, TV_OVERLAY_WIDTH, TV_OVERLAY_HEIGHT)) {
             hullsToCut.push(hull);
@@ -748,14 +879,61 @@ export function VanViewport(props: VanViewportProps) {
 
       const p = propsRef.current;
 
-      // Advance camper van travel physics synchronously before scene sync so biome swaps render same frame
+      // Track recent rain so post-rain rainbow phenomena appear naturally after a shower eases
+      const curRain = p.room?.window.rainIntensity ?? 0;
+      if (curRain > 0.25) {
+        recentRainTimer = 95;
+      } else if (recentRainTimer > 0) {
+        recentRainTimer = Math.max(0, recentRainTimer - dt);
+      }
+
+      // Advance camper van travel physics synchronously so continuous dual-biome transitions update every frame
       if (!p.isTitleMode) {
-        const prevBiome = travelRef.current.activeBiome;
-        travelRef.current = stepTravelState(travelRef.current, dt, elapsed);
-        if (travelRef.current.activeBiome !== prevBiome) {
-          lastSceneStateSig = '';
+        const isParkedInCamp = Boolean(p.camping?.active && p.camping.phase === 'parked');
+        if (isParkedInCamp && !parkingPendingRef.current) {
+          // Stop unnecessary travel physics updates while peacefully parked at campsite
+          if (travelRef.current.speedMps !== 0 || travelRef.current.speedKmh !== 0) {
+            travelRef.current = {
+              ...travelRef.current,
+              speedMps: 0,
+              speedKmh: 0,
+              suspensionBobY: 0,
+              suspensionRollZ: 0,
+              pitchImpulse: 0,
+            };
+          }
+        } else {
+          const prevPhase = travelRef.current.phase;
+          travelRef.current = stepTravelState(travelRef.current, dt, elapsed, {
+            timeOfDay: p.room?.timeOfDay ?? 'night',
+            rainIntensity: curRain,
+            recentRain: recentRainTimer > 0,
+          });
+          if (travelRef.current.phase !== prevPhase && (travelRef.current.phase === 'arrived' || travelRef.current.phase === 'idle')) {
+            lastSceneStateSig = '';
+          }
+          if (
+            parkingPendingRef.current &&
+            travelRef.current.speedMps <= 0.12 &&
+            (travelRef.current.phase === 'idle' || travelRef.current.phase === 'arrived')
+          ) {
+            parkingPendingRef.current = false;
+            travelRef.current = {
+              ...travelRef.current,
+              phase: 'idle',
+              speedMps: 0,
+              speedKmh: 0,
+              suspensionBobY: 0,
+              suspensionRollZ: 0,
+              pitchImpulse: 0,
+              eventLabel: '',
+            };
+            lastSceneStateSig = '';
+            p.onParkingArrived?.();
+          }
         }
       } else if (travelRef.current.activeBiome !== p.environmentPreset || travelRef.current.phase !== 'idle') {
+        parkingPendingRef.current = false;
         travelRef.current = createInitialTravelState(p.environmentPreset);
         lastSceneStateSig = '';
       }
@@ -865,10 +1043,10 @@ export function VanViewport(props: VanViewportProps) {
           camPitch = nextClamped.pitch;
         }
 
-        // Camera strictly stays on the resolved safe anchor + subtle travel suspension motion (zero at rest)
+        // Camera strictly stays on the resolved safe anchor + subtle travel suspension & hill slope pitch (zero at rest)
         const trv = travelRef.current;
         camera.position.set(activeAnchor.x, activeAnchor.y + trv.suspensionBobY, activeAnchor.z);
-        camera.rotation.set(camPitch + trv.pitchImpulse, camYaw, trv.suspensionRollZ, 'YXZ');
+        camera.rotation.set(camPitch + trv.pitchImpulse + trv.roadSlopePitch, camYaw, trv.suspensionRollZ, 'YXZ');
       }
 
       // Smoothly move & animate characters (hide own rig in First-Person playing mode)
@@ -890,8 +1068,24 @@ export function VanViewport(props: VanViewportProps) {
       vanCtrl.updateFrame(dt, elapsed, travelRef.current);
       renderer.render(vanCtrl.scene, camera);
 
-      // Throttled travel status updates to HUD (~6 Hz or immediately on phase/biome transition)
+      // Throttled tunnel acoustic factor + read-only viewport travel attributes for inspection
       const trvNow = travelRef.current;
+      if (p.onTunnelFactor && Math.abs(trvNow.tunnelFactor - lastTunnelReported) > 0.02) {
+        lastTunnelReported = trvNow.tunnelFactor;
+        p.onTunnelFactor(trvNow.tunnelFactor);
+      }
+      if (rootRef.current && now - lastDatasetAt > 200) {
+        lastDatasetAt = now;
+        const ds = rootRef.current.dataset;
+        ds.travelWorldS = trvNow.worldS.toFixed(1);
+        ds.travelZone = trvNow.activeZone;
+        ds.travelTunnelFactor = trvNow.tunnelFactor.toFixed(2);
+        ds.travelEvent = trvNow.roadEvents.active.type;
+        ds.travelAtmo = trvNow.roadEvents.atmosphereEvent;
+        ds.travelSpeedKmh = String(Math.round(trvNow.speedKmh));
+      }
+
+      // Throttled travel status updates to HUD (~6 Hz or immediately on phase/biome transition)
       if (
         p.onTravelUpdate &&
         (trvNow.phase !== lastReportedPhase ||
@@ -905,6 +1099,10 @@ export function VanViewport(props: VanViewportProps) {
           phase: trvNow.phase,
           destination: trvNow.destination,
           activeBiome: trvNow.activeBiome,
+          activeZone: trvNow.activeZone,
+          worldS: trvNow.worldS,
+          isContinuousCruise: trvNow.isContinuousCruise,
+          eventLabel: trvNow.eventLabel,
           speedKmh: trvNow.speedKmh,
           progress: trvNow.progress,
         });
@@ -915,9 +1113,10 @@ export function VanViewport(props: VanViewportProps) {
       if (overlayEl) {
         const vw = mount?.clientWidth || window.innerWidth;
         const vh = mount?.clientHeight || window.innerHeight;
-        const showYoutubeOnTv = !p.isTitleMode && p.room?.tv.mode === 'youtube' && Boolean(p.room?.tv.videoId);
+        const tvPowered = p.cabinState?.tvPowerOn ?? true;
+        const showYoutubeOnTv = !p.isTitleMode && tvPowered && p.room?.tv.mode === 'youtube' && Boolean(p.room?.tv.videoId);
         if (showYoutubeOnTv) {
-          updateTvOverlayAndOcclusion(overlayEl, vw, vh, now, p.youId);
+          updateTvOverlayAndOcclusion(overlayEl, vw, vh, now, p.youId, p.activePov, povTransitionRef.current.active);
         } else {
           overlayEl.style.visibility = 'hidden';
           overlayEl.style.opacity = '0';
@@ -936,7 +1135,7 @@ export function VanViewport(props: VanViewportProps) {
         const hits = raycaster.intersectObjects(vanCtrl.interactables, false);
         if (hits.length > 0 && hits[0].distance <= 2.9) {
           const tag = hits[0].object.userData.interactive as InteractiveTarget;
-          const label = String(hits[0].object.userData.interactiveLabel || '').split('·')[0].trim();
+          const label = getShortInteractLabel(tag);
           const uv = hits[0].uv ? { x: hits[0].uv.x, y: hits[0].uv.y } : undefined;
           currentAimHit = { tag, label, uv };
           setAimPrompt(`[E] ${label}`);
@@ -967,12 +1166,42 @@ export function VanViewport(props: VanViewportProps) {
         rootRef.current.dataset.environment = p.environmentPreset;
         rootRef.current.dataset.rainPreset = p.rainPreset;
         rootRef.current.dataset.travelPhase = travelRef.current.phase;
+        rootRef.current.dataset.travelOrigin = travelRef.current.origin;
         rootRef.current.dataset.travelDest = travelRef.current.destination;
         rootRef.current.dataset.travelBiome = travelRef.current.activeBiome;
         rootRef.current.dataset.travelSpeed = String(travelRef.current.speedKmh);
         rootRef.current.dataset.travelProgress = travelRef.current.progress.toFixed(3);
+        rootRef.current.dataset.travelTransition = travelRef.current.transitionProgress.toFixed(3);
+        rootRef.current.dataset.travelFrontX = travelRef.current.transitionFrontX.toFixed(1);
         rootRef.current.dataset.travelScroll = travelRef.current.scrollDistance.toFixed(2);
         rootRef.current.dataset.softwareGl = isSoftwareGl ? 'true' : 'false';
+        if (p.cabinState) {
+          rootRef.current.dataset.sideDoorOpen = String(p.cabinState.sideDoorOpen);
+          rootRef.current.dataset.leftWindowOpen = String(p.cabinState.leftWindowOpen);
+          rootRef.current.dataset.rightWindowOpen = String(p.cabinState.rightWindowOpen);
+          rootRef.current.dataset.cabWindowOpen = String(p.cabinState.cabWindowOpen);
+          rootRef.current.dataset.acOn = String(p.cabinState.acOn);
+          rootRef.current.dataset.tvPowerOn = String(p.cabinState.tvPowerOn);
+          rootRef.current.dataset.fridgeOpen = String(p.cabinState.fridgeOpen);
+          rootRef.current.dataset.gloveboxOpen = String(p.cabinState.gloveboxOpen);
+          rootRef.current.dataset.cupPlaced = String(p.cabinState.cupPlaced);
+        }
+        if (p.restMode) {
+          rootRef.current.dataset.restMode = p.restMode.mode;
+          rootRef.current.dataset.ambientLightOn = String(p.restMode.ambientLightOn);
+          rootRef.current.dataset.relaxSoundsOn = String(p.restMode.relaxSoundsOn);
+          rootRef.current.dataset.relaxSoundscape = p.restMode.relaxSoundscape;
+        }
+        if (p.camping) {
+          rootRef.current.dataset.campingActive = String(p.camping.active);
+          rootRef.current.dataset.campingPhase = p.camping.phase;
+          rootRef.current.dataset.campingLocation = p.camping.locationId;
+          rootRef.current.dataset.campingTime = p.camping.timePreset;
+          rootRef.current.dataset.campingFire = String(p.camping.campfireOn);
+          rootRef.current.dataset.extLights = String(p.camping.exteriorLightsOn);
+          rootRef.current.dataset.engineOn = String(p.camping.engineOn);
+        }
+        rootRef.current.dataset.selectedTarget = p.selectedTarget ?? '';
         if (smoothedFps > 0) {
           rootRef.current.dataset.fps = String(smoothedFps);
         }
@@ -1028,7 +1257,7 @@ export function VanViewport(props: VanViewportProps) {
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
-      canvas.removeEventListener('pointercancel', onPointerUp);
+      canvas.removeEventListener('pointercancel', onPointerCancel);
       canvas.removeEventListener('webglcontextlost', onContextLost);
       for (const entry of charRigs.values()) {
         entry.rig.dispose();
@@ -1089,8 +1318,8 @@ export function VanViewport(props: VanViewportProps) {
         </div>
       )}
 
-      {/* Subtle center aim interact hint for keyboard [E] (desktop, raised above Hide Controls handle) */}
-      {!props.isTitleMode && !props.hudHidden && aimPrompt && (
+      {/* Subtle center aim interact hint for keyboard [E] (desktop, hidden while action prompt is open) */}
+      {!props.isTitleMode && !props.hudHidden && !props.selectedTarget && aimPrompt && (
         <div
           className="hidden sm:flex pointer-events-none fixed bottom-32 left-1/2 -translate-x-1/2 z-20 px-2.5 py-1 rounded-md text-[11px] font-medium text-[#f6f0e8] items-center gap-1.5"
           style={{
@@ -1102,13 +1331,14 @@ export function VanViewport(props: VanViewportProps) {
         </div>
       )}
 
-      {/* Subtle hover affordance tooltip */}
-      {hoveredLabel && !props.isTitleMode && (
+      {/* Subtle hover affordance tooltip (suppressed while action prompt is open; reappears when closed if cursor stays on object) */}
+      {hoveredLabel && !props.isTitleMode && !props.selectedTarget && (
         <div
+          data-testid="hover-tooltip"
           className="pointer-events-none fixed z-20 px-2.5 py-1 rounded-md text-xs text-[#f6f0e8] whitespace-nowrap"
           style={{
-            left: `${hoveredLabel.x + 14}px`,
-            top: `${hoveredLabel.y - 12}px`,
+            left: `min(${hoveredLabel.x + 14}px, calc(100vw - 260px))`,
+            top: `max(12px, ${hoveredLabel.y - 12}px)`,
             backgroundColor: 'rgba(22, 17, 14, 0.9)',
             border: '1px solid rgba(232, 164, 104, 0.3)',
           }}

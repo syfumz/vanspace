@@ -12,8 +12,24 @@ import type {
 } from '../shared/types';
 import { getRainPresetConfig } from '../shared/environment';
 import type { TravelState } from '../shared/travelEngine';
+import {
+  CABIN_LIMITS,
+  DEFAULT_CABIN_STATE,
+  type CabinInteractState,
+} from '../shared/cabinInteractables';
+import {
+  computeRestLightingTargets,
+  createInitialRestModeState,
+  type RestModeState,
+} from '../shared/restMode';
+import {
+  createInitialCampingState,
+  getCampingTimeLightingBias,
+  type CampingState,
+} from '../shared/camping';
 import { createProceduralTextures, paintTvStandby, WindowGlassPainter } from './textures';
 import { buildOutdoorWorlds } from './outdoorWorlds';
+import { buildCampingSite } from './campingSite';
 
 export interface VanSceneController {
   scene: THREE.Scene;
@@ -31,6 +47,10 @@ export interface VanSceneController {
     window: WindowState;
     table: TableState;
     tv: TVState;
+    cabin?: CabinInteractState;
+    restMode?: RestModeState;
+    camping?: CampingState;
+    selectedTarget?: string | null;
     screenVideoEl?: HTMLVideoElement | null;
     mediaImageEl?: HTMLImageElement | null;
   }) => void;
@@ -106,14 +126,31 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   const occluders: THREE.Object3D[] = [];
   let activeQuality: QualityPreset = 'medium';
 
+  const interactablesByTag = new Map<string, THREE.Object3D>();
   const registerInteractable = (obj: THREE.Object3D, tag: string, label: string) => {
     obj.userData.interactive = tag;
     obj.userData.interactiveLabel = label;
     interactables.push(obj);
+    if (!interactablesByTag.has(tag)) {
+      interactablesByTag.set(tag, obj);
+    }
   };
   const registerOccluder = (obj: THREE.Object3D) => {
     occluders.push(obj);
   };
+
+  // Subtle selection halo ring for hovered/selected 3D interactables
+  const selectRingMat = new THREE.MeshBasicMaterial({
+    color: 0xe8a468,
+    transparent: true,
+    opacity: 0.72,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const selectRing = new THREE.Mesh(new THREE.RingGeometry(0.055, 0.072, 24), selectRingMat);
+  selectRing.visible = false;
+  selectRing.renderOrder = 8;
+  scene.add(selectRing);
 
   // --- Shared PBR Materials ---
   const floorMat = new THREE.MeshStandardMaterial({
@@ -319,6 +356,14 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   cabinFill.position.set(1.05, 1.42, 0.85);
   scene.add(cabinFill);
 
+  // Soft warm cove Ambient LED fill lights (activated smoothly during Sleep & Relax Mode)
+  const ambientLedLeft = new THREE.PointLight(0xffa459, 0, 5.6, 1.6);
+  ambientLedLeft.position.set(-0.35, 1.88, -0.96);
+  scene.add(ambientLedLeft);
+  const ambientLedRight = new THREE.PointLight(0xffb46e, 0, 5.6, 1.6);
+  ambientLedRight.position.set(-0.15, 1.88, 0.96);
+  scene.add(ambientLedRight);
+
   // --- VAN INTERIOR SHELL ---
   // Dimensions: X = -2.15 (rear) to +2.35 (cab), Z = -1.22 (window side) to +1.22 (TV/door side), Y = 0 to 2.08
   const vanGroup = new THREE.Group();
@@ -374,18 +419,58 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   coveStripR.position.set(-0.08, 2.015, 1.01);
   vanGroup.add(coveStripR);
 
-  // Overhead curved camper storage cabinets (rear-left above sofa sightline)
+  // Overhead curved camper storage cabinets (rear-left above sofa sightline) with flip-up hinged doors & interior cubby
   const overheadCab = new THREE.Group();
   overheadCab.position.set(-0.92, 1.88, -1.02);
-  const cabBody = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.24, 0.34), walnutMat);
-  overheadCab.add(cabBody);
-  [-0.48, 0.0, 0.48].forEach((cx) => {
+  const darkCubbyMat = new THREE.MeshStandardMaterial({ color: 0x241913, roughness: 0.92 });
+  // Outer cabinet box built as recessed open-front carcass so opening doors reveals real storage depth
+  const cabBack = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.24, 0.025), darkCubbyMat);
+  cabBack.position.set(0, 0, -0.158);
+  overheadCab.add(cabBack);
+  const cabTop = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.026, 0.34), walnutMat);
+  cabTop.position.set(0, 0.107, 0);
+  overheadCab.add(cabTop);
+  const cabBot = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.026, 0.34), walnutMat);
+  cabBot.position.set(0, -0.107, 0);
+  overheadCab.add(cabBot);
+  [-0.748, -0.252, 0.252, 0.748].forEach((dx) => {
+    const div = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.214, 0.33), walnutMat);
+    div.position.set(dx, 0, 0);
+    overheadCab.add(div);
+  });
+  // Small stored props inside overhead cubbies (visible when doors flip open)
+  const towelRoll = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.042, 0.24, 10), linenMat);
+  towelRoll.rotation.z = Math.PI / 2;
+  towelRoll.position.set(-0.49, -0.052, -0.02);
+  overheadCab.add(towelRoll);
+  const spiceJar = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.11, 10), ceramicMat);
+  spiceJar.position.set(0.0, -0.035, -0.03);
+  overheadCab.add(spiceJar);
+  const tinBox = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.09, 0.12), terracottaMat);
+  tinBox.position.set(0.49, -0.048, -0.03);
+  overheadCab.add(tinBox);
+
+  const overheadDoorPivots: THREE.Group[] = [];
+  [-0.49, 0.0, 0.49].forEach((cx, idx) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(cx, 0.1, 0.165); // Top horizontal hinge edge
     const door = new THREE.Mesh(new THREE.BoxGeometry(0.47, 0.2, 0.022), ceilingMat);
-    door.position.set(cx, 0, 0.175);
-    overheadCab.add(door);
-    const latch = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.018, 0.024), brushedSteelMat);
-    latch.position.set(cx, -0.055, 0.188);
-    overheadCab.add(latch);
+    door.position.set(0, -0.1, 0);
+    pivot.add(door);
+    const latch = new THREE.Mesh(new THREE.BoxGeometry(0.064, 0.018, 0.024), brushedSteelMat);
+    latch.position.set(0, -0.155, 0.015);
+    pivot.add(latch);
+    // Tiny chrome hinge knuckles along top seam
+    [-0.14, 0.14].forEach((hx) => {
+      const hk = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.028, 6), chromeMat);
+      hk.rotation.z = Math.PI / 2;
+      hk.position.set(hx, 0, 0.008);
+      pivot.add(hk);
+    });
+    const hitTag = idx === 0 ? 'overheadCab0' : idx === 1 ? 'overheadCab1' : 'overheadCab2';
+    registerInteractable(door, hitTag, `Kabinet Atas ${idx + 1} · Klik untuk buka/tutup`);
+    overheadCab.add(pivot);
+    overheadDoorPivots.push(pivot);
   });
   vanGroup.add(overheadCab);
 
@@ -436,38 +521,6 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   tvWallRear.receiveShadow = true;
   vanGroup.add(tvWallRear);
 
-  const rightWinBot = new THREE.Mesh(new THREE.BoxGeometry(1.74, 0.86, 0.1), plasterWallMat);
-  rightWinBot.position.set(1.51, 0.43, 1.24);
-  vanGroup.add(rightWinBot);
-
-  const rightWinTop = new THREE.Mesh(new THREE.BoxGeometry(1.74, 0.36, 0.1), plasterWallMat);
-  rightWinTop.position.set(1.51, 1.94, 1.24);
-  vanGroup.add(rightWinTop);
-
-  const rightWinPillarF = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.94, 0.12), plasterWallMat);
-  rightWinPillarF.position.set(2.22, 1.31, 1.24);
-  vanGroup.add(rightWinPillarF);
-
-  // Right-side forward window frame, sill & clear optical glass
-  const rWinW = 1.42;
-  const rWinH = 0.9;
-  const rightWinGroup = new THREE.Group();
-  rightWinGroup.position.set(1.35, 1.31, 1.22);
-  vanGroup.add(rightWinGroup);
-  const rSill = new THREE.Mesh(new THREE.BoxGeometry(rWinW + 0.1, 0.044, 0.18), walnutMat);
-  rSill.position.set(0, -rWinH / 2 - 0.015, -0.04);
-  rightWinGroup.add(rSill);
-  const rFrameT = new THREE.Mesh(new THREE.BoxGeometry(rWinW + 0.06, 0.042, 0.08), glassFrameMat);
-  rFrameT.position.set(0, rWinH / 2 + 0.01, 0);
-  rightWinGroup.add(rFrameT);
-  const rFrameB = rFrameT.clone();
-  rFrameB.position.set(0, -rWinH / 2 + 0.008, 0);
-  rightWinGroup.add(rFrameB);
-  [-rWinW / 2, 0.18, rWinW / 2].forEach((mx) => {
-    const mull = new THREE.Mesh(new THREE.BoxGeometry(mx === 0.18 ? 0.024 : 0.044, rWinH, 0.075), glassFrameMat);
-    mull.position.set(mx, 0, 0);
-    rightWinGroup.add(mull);
-  });
   const sideGlassMat = new THREE.MeshPhysicalMaterial({
     color: 0xdcebf6,
     roughness: 0.06,
@@ -478,10 +531,159 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     clearcoat: 1.0,
     side: THREE.DoubleSide,
   });
-  const rGlass = new THREE.Mesh(new THREE.PlaneGeometry(rWinW, rWinH), sideGlassMat);
+
+  // Right-side wall header, sill & forward fixed window section (X = +1.38..+2.06)
+  // Door opening carved cleanly at X = +0.66..+1.38, Y = 0.0..1.86 so hinged door swings OUTWARD (+Z) with zero interior clipping
+  const rightWinBot = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.86, 0.1), plasterWallMat);
+  rightWinBot.position.set(1.88, 0.43, 1.24);
+  vanGroup.add(rightWinBot);
+
+  // Subtle dark inner pocket on lower right wall to conceal rolled-down right window glass
+  const rightWinPocket = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.8, 0.025), matteBlackMat);
+  rightWinPocket.position.set(1.73, 0.42, 1.295);
+  vanGroup.add(rightWinPocket);
+
+  const rightWinTop = new THREE.Mesh(new THREE.BoxGeometry(1.74, 0.36, 0.1), plasterWallMat);
+  rightWinTop.position.set(1.51, 2.0, 1.24);
+  vanGroup.add(rightWinTop);
+
+  const rightWinPillarF = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.98, 0.12), plasterWallMat);
+  rightWinPillarF.position.set(2.22, 1.33, 1.24);
+  vanGroup.add(rightWinPillarF);
+
+  // Aluminum entry door frame jambs & low threshold sill (keeps door opening realistic when swung open)
+  const doorJambRear = new THREE.Mesh(new THREE.BoxGeometry(0.045, 1.88, 0.12), glassFrameMat);
+  doorJambRear.position.set(0.64, 0.94, 1.24);
+  vanGroup.add(doorJambRear);
+  const doorJambFwd = new THREE.Mesh(new THREE.BoxGeometry(0.045, 1.88, 0.12), glassFrameMat);
+  doorJambFwd.position.set(1.4, 0.94, 1.24);
+  vanGroup.add(doorJambFwd);
+  const doorHeader = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.045, 0.12), glassFrameMat);
+  doorHeader.position.set(1.02, 1.855, 1.24);
+  vanGroup.add(doorHeader);
+  const doorSill = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.036, 0.16), brushedSteelMat);
+  doorSill.position.set(1.02, 0.022, 1.24);
+  vanGroup.add(doorSill);
+  const outerStep = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.032, 0.18), brushedSteelMat);
+  outerStep.position.set(1.02, -0.09, 1.38);
+  vanGroup.add(outerStep);
+
+  // Articulated Right-Side Hinged Camper Entry Door (pivots at X=0.66, Z=1.24, swings OUTWARD +Z via negative rotation.y)
+  const sideDoorPivot = new THREE.Group();
+  sideDoorPivot.position.set(0.66, 0, 1.24);
+  vanGroup.add(sideDoorPivot);
+  const dWidth = 0.72;
+  const dWinBot = 0.86;
+  const dWinH = 0.9;
+  // Lower door panel (interior plaster + exterior dark shell + weatherseal frame)
+  const doorLowerIn = new THREE.Mesh(new THREE.BoxGeometry(dWidth, dWinBot, 0.068), plasterWallMat);
+  doorLowerIn.position.set(dWidth / 2, dWinBot / 2, 0);
+  sideDoorPivot.add(doorLowerIn);
+  const doorLowerTrim = new THREE.Mesh(new THREE.BoxGeometry(dWidth - 0.06, 0.04, 0.02), walnutMat);
+  doorLowerTrim.position.set(dWidth / 2, dWinBot - 0.015, -0.038);
+  sideDoorPivot.add(doorLowerTrim);
+  const doorUpperRail = new THREE.Mesh(new THREE.BoxGeometry(dWidth, 0.1, 0.072), glassFrameMat);
+  doorUpperRail.position.set(dWidth / 2, dWinBot + dWinH + 0.04, 0);
+  sideDoorPivot.add(doorUpperRail);
+  const doorStileL = new THREE.Mesh(new THREE.BoxGeometry(0.052, dWinH + 0.08, 0.072), glassFrameMat);
+  doorStileL.position.set(0.026, dWinBot + dWinH / 2, 0);
+  sideDoorPivot.add(doorStileL);
+  const doorStileR = new THREE.Mesh(new THREE.BoxGeometry(0.052, dWinH + 0.08, 0.072), glassFrameMat);
+  doorStileR.position.set(dWidth - 0.026, dWinBot + dWinH / 2, 0);
+  sideDoorPivot.add(doorStileR);
+  // Door window glass & sill (rides naturally with the hinged door)
+  const doorGlass = new THREE.Mesh(new THREE.PlaneGeometry(dWidth - 0.09, dWinH), sideGlassMat);
+  doorGlass.position.set(dWidth / 2, dWinBot + dWinH / 2, 0);
+  doorGlass.rotation.y = Math.PI;
+  doorGlass.renderOrder = 2;
+  sideDoorPivot.add(doorGlass);
+  // Exterior hinges along rear edge (X = 0)
+  [0.32, 1.48].forEach((hy) => {
+    const hng = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.09, 8), chromeMat);
+    hng.position.set(0, hy, 0.046);
+    sideDoorPivot.add(hng);
+  });
+  // Interior brushed aluminum door pull & latch handle (crisp satin metal contrast)
+  const doorHandlePlate = new THREE.Mesh(new THREE.BoxGeometry(0.088, 0.132, 0.018), dashPlasticMat);
+  doorHandlePlate.position.set(dWidth - 0.11, 0.96, -0.042);
+  sideDoorPivot.add(doorHandlePlate);
+  const doorHandle = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.024, 0.034), chromeMat);
+  doorHandle.position.set(dWidth - 0.11, 0.96, -0.062);
+  sideDoorPivot.add(doorHandle);
+  // Full door grab hitbox (excludes glass clipping ambiguity)
+  const doorHit = new THREE.Mesh(
+    new THREE.BoxGeometry(dWidth, 1.82, 0.12),
+    new THREE.MeshBasicMaterial({ visible: false }),
+  );
+  doorHit.position.set(dWidth / 2, 0.91, -0.01);
+  registerInteractable(doorHit, 'sideDoor', 'Pintu Samping · Klik untuk buka/tutup');
+  sideDoorPivot.add(doorHit);
+
+  // Wall-mounted slim Camper Control Panel flush in front of TV slat panel (between TV rim X=0.45 and door jamb X=0.618)
+  const ctrlPanelGroup = new THREE.Group();
+  ctrlPanelGroup.position.set(0.535, 1.24, 1.156);
+  const cpPlate = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.2, 0.018), matteBlackMat);
+  ctrlPanelGroup.add(cpPlate);
+  const cpFrame = new THREE.Mesh(new THREE.BoxGeometry(0.124, 0.214, 0.01), brushedSteelMat);
+  cpFrame.position.z = 0.006;
+  ctrlPanelGroup.add(cpFrame);
+  const cpLedLampMat = new THREE.MeshBasicMaterial({ color: 0xe8a468 });
+  const cpLedAcMat = new THREE.MeshBasicMaterial({ color: 0x3b444c });
+  const cpLedFridgeMat = new THREE.MeshBasicMaterial({ color: 0x3b444c });
+  const cpLedDoorMat = new THREE.MeshBasicMaterial({ color: 0x3b444c });
+  [
+    { y: 0.055, mat: cpLedLampMat },
+    { y: 0.018, mat: cpLedAcMat },
+    { y: -0.019, mat: cpLedFridgeMat },
+    { y: -0.056, mat: cpLedDoorMat },
+  ].forEach((row) => {
+    const sw = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.02, 0.016), dashPlasticMat);
+    sw.position.set(-0.016, row.y, -0.008);
+    ctrlPanelGroup.add(sw);
+    const led = new THREE.Mesh(new THREE.CircleGeometry(0.0065, 10), row.mat);
+    led.position.set(0.028, row.y, -0.012);
+    led.rotation.y = Math.PI;
+    ctrlPanelGroup.add(led);
+  });
+  registerInteractable(cpPlate, 'controlPanel', 'Panel Kontrol · Klik untuk atur kabin');
+  vanGroup.add(ctrlPanelGroup);
+
+  // Right-side forward window frame, sill & roll-down clear optical glass (X = 1.38..2.06)
+  const rWinW = 0.68;
+  const rWinH = 0.9;
+  const rightWinGroup = new THREE.Group();
+  rightWinGroup.position.set(1.72, 1.31, 1.22);
+  vanGroup.add(rightWinGroup);
+  const rSill = new THREE.Mesh(new THREE.BoxGeometry(rWinW + 0.08, 0.044, 0.18), walnutMat);
+  rSill.position.set(0, -rWinH / 2 - 0.015, -0.04);
+  rightWinGroup.add(rSill);
+  const rFrameT = new THREE.Mesh(new THREE.BoxGeometry(rWinW + 0.06, 0.042, 0.08), glassFrameMat);
+  rFrameT.position.set(0, rWinH / 2 + 0.01, 0);
+  rightWinGroup.add(rFrameT);
+  const rFrameB = rFrameT.clone();
+  rFrameB.position.set(0, -rWinH / 2 + 0.008, 0);
+  rightWinGroup.add(rFrameB);
+  [-rWinW / 2, rWinW / 2].forEach((mx) => {
+    const mull = new THREE.Mesh(new THREE.BoxGeometry(0.042, rWinH, 0.075), glassFrameMat);
+    mull.position.set(mx, 0, 0);
+    rightWinGroup.add(mull);
+  });
+  // Animated roll-down glass sash (with rubber top trim edge visible when lowered!)
+  const rightWinSash = new THREE.Group();
+  const rGlass = new THREE.Mesh(new THREE.PlaneGeometry(rWinW - 0.04, rWinH), sideGlassMat);
   rGlass.rotation.y = Math.PI;
   rGlass.renderOrder = 2;
-  rightWinGroup.add(rGlass);
+  rightWinSash.add(rGlass);
+  const rTopTrim = new THREE.Mesh(new THREE.BoxGeometry(rWinW - 0.02, 0.018, 0.022), matteBlackMat);
+  rTopTrim.position.set(0, rWinH / 2 - 0.008, 0);
+  rightWinSash.add(rTopTrim);
+  rightWinGroup.add(rightWinSash);
+  const rWinHit = new THREE.Mesh(
+    new THREE.BoxGeometry(rWinW, rWinH, 0.09),
+    new THREE.MeshBasicMaterial({ visible: false }),
+  );
+  registerInteractable(rWinHit, 'rightWindow', 'Jendela Kanan · Klik untuk buka/tutup');
+  rightWinGroup.add(rWinHit);
 
   // Trim slat panel neatly framing the Smart TV without touching the right forward window
   const tvSlatPanel = new THREE.Mesh(new THREE.BoxGeometry(1.62, 1.44, 0.03), slatMat);
@@ -514,13 +716,32 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   leftCabPillarF.position.set(2.3, 1.32, -1.22);
   vanGroup.add(leftCabPillarF);
 
+  // Articulated Left Cab Side Roll-Down Window (descends smoothly into lower door wall pocket)
+  const leftCabPocket = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.8, 0.025), matteBlackMat);
+  leftCabPocket.position.set(1.86, 0.42, -1.295);
+  vanGroup.add(leftCabPocket);
+  const leftCabWinSash = new THREE.Group();
+  leftCabWinSash.position.set(1.86, 1.31, -1.22);
   const leftCabGlass = new THREE.Mesh(new THREE.PlaneGeometry(0.68, 0.9), sideGlassMat);
-  leftCabGlass.position.set(1.86, 1.31, -1.22);
   leftCabGlass.renderOrder = 2;
-  vanGroup.add(leftCabGlass);
+  leftCabWinSash.add(leftCabGlass);
+  const leftCabTopTrim = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.018, 0.022), matteBlackMat);
+  leftCabTopTrim.position.set(0, 0.442, 0);
+  leftCabWinSash.add(leftCabTopTrim);
+  vanGroup.add(leftCabWinSash);
+  const leftCabFrameTop = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.04, 0.08), glassFrameMat);
+  leftCabFrameTop.position.set(1.86, 1.76, -1.22);
+  vanGroup.add(leftCabFrameTop);
   const leftCabFrameBot = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.04, 0.08), glassFrameMat);
   leftCabFrameBot.position.set(1.86, 0.86, -1.22);
   vanGroup.add(leftCabFrameBot);
+  const leftCabHit = new THREE.Mesh(
+    new THREE.BoxGeometry(0.68, 0.9, 0.09),
+    new THREE.MeshBasicMaterial({ visible: false }),
+  );
+  leftCabHit.position.set(1.86, 1.31, -1.22);
+  registerInteractable(leftCabHit, 'cabWindow', 'Jendela Kabin · Klik untuk buka/tutup');
+  vanGroup.add(leftCabHit);
 
   // --- MODERN CAMPER VAN COCKPIT, DASHBOARD & WIDE FRONT WINDSHIELD (X = +2.02..+2.48) ---
   const dashGroup = new THREE.Group();
@@ -543,7 +764,7 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   hoodEdge.rotation.z = -0.11;
   dashGroup.add(hoodEdge);
 
-  // Center dash console & cupholders tray
+  // Center dash console & interactive cupholders tray
   const centerConsole = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.34, 0.42), dashPlasticMat);
   centerConsole.position.set(1.98, 0.56, 0.12);
   dashGroup.add(centerConsole);
@@ -553,30 +774,112 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     cupRim.position.set(1.94, 0.735, cz);
     dashGroup.add(cupRim);
   });
+  // Removable insulated travel coffee cup in front cup holder
+  const travelCupGroup = new THREE.Group();
+  travelCupGroup.position.set(1.94, 0.74, 0.02);
+  const tCupBody = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.036, 0.028, 0.135, 14),
+    new THREE.MeshStandardMaterial({ color: 0x4b6355, roughness: 0.42, metalness: 0.15 }),
+  );
+  tCupBody.position.y = 0.068;
+  travelCupGroup.add(tCupBody);
+  const tCupSleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.033, 0.042, 14), leatherMat);
+  tCupSleeve.position.y = 0.065;
+  travelCupGroup.add(tCupSleeve);
+  const tCupLid = new THREE.Mesh(new THREE.CylinderGeometry(0.038, 0.038, 0.016, 14), matteBlackMat);
+  tCupLid.position.y = 0.14;
+  travelCupGroup.add(tCupLid);
+  travelCupGroup.visible = false;
+  dashGroup.add(travelCupGroup);
+  const cupHit = new THREE.Mesh(
+    new THREE.BoxGeometry(0.16, 0.18, 0.28),
+    new THREE.MeshBasicMaterial({ visible: false }),
+  );
+  cupHit.position.set(1.94, 0.79, 0.11);
+  registerInteractable(cupHit, 'cupHolder', 'Cup Holder · Klik untuk taruh/angkat cangkir');
+  dashGroup.add(cupHit);
 
   // Brushed aluminum horizontal accent trim bar across dashboard
   const dashTrim = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.024, 2.28), brushedSteelMat);
   dashTrim.position.set(1.97, 0.73, 0);
   dashGroup.add(dashTrim);
 
-  // Passenger glovebox seam panel + chrome latch
-  const gloveSeam = new THREE.Mesh(new THREE.BoxGeometry(0.016, 0.22, 0.62), matteBlackMat);
-  gloveSeam.position.set(1.975, 0.56, -0.58);
-  dashGroup.add(gloveSeam);
-  const gloveHandle = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.02, 0.11), chromeMat);
-  gloveHandle.position.set(1.964, 0.62, -0.44);
-  dashGroup.add(gloveHandle);
+  // Passenger glovebox recessed bay + articulated tilt-down hinged door + chrome latch
+  const gloveRecess = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.205, 0.6), matteBlackMat);
+  gloveRecess.position.set(1.995, 0.56, -0.58);
+  dashGroup.add(gloveRecess);
+  const gloveMap = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.12, 0.18), pageMat);
+  gloveMap.position.set(1.992, 0.51, -0.62);
+  gloveMap.rotation.x = 0.15;
+  dashGroup.add(gloveMap);
+  const glovePivot = new THREE.Group();
+  glovePivot.position.set(1.975, 0.45, -0.58); // Bottom hinge edge tilts toward cabin (-X)
+  const gloveDoor = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.22, 0.62), dashPlasticMat);
+  gloveDoor.position.set(0, 0.11, 0);
+  glovePivot.add(gloveDoor);
+  const gloveHandle = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.02, 0.11), chromeMat);
+  gloveHandle.position.set(-0.014, 0.175, 0.14);
+  glovePivot.add(gloveHandle);
+  registerInteractable(gloveDoor, 'glovebox', 'Laci Dashboard · Klik untuk buka/tutup');
+  dashGroup.add(glovePivot);
 
-  // 4 AC Air Vents with metallic louver slats
-  [-0.92, -0.02, 0.28, 0.96].forEach((vz) => {
+  // AC Control Strip + status LED below infotainment screen
+  const acLedMat = new THREE.MeshBasicMaterial({ color: 0x3b444c });
+  const acPanel = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.056, 0.26), matteBlackMat);
+  acPanel.position.set(1.792, 0.72, 0.12);
+  dashGroup.add(acPanel);
+  const acLed = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.014, 0.1), acLedMat);
+  acLed.position.set(1.778, 0.735, 0.12);
+  dashGroup.add(acLed);
+  [-0.08, 0.08].forEach((dz) => {
+    const dial = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.018, 12), chromeMat);
+    dial.rotation.z = Math.PI / 2;
+    dial.position.set(1.778, 0.71, 0.12 + dz);
+    dashGroup.add(dial);
+  });
+  const acCtrlHit = new THREE.Mesh(
+    new THREE.BoxGeometry(0.08, 0.09, 0.3),
+    new THREE.MeshBasicMaterial({ visible: false }),
+  );
+  acCtrlHit.position.set(1.79, 0.72, 0.12);
+  registerInteractable(acCtrlHit, 'ac', 'AC Kabin · Klik untuk nyalakan/matikan');
+  dashGroup.add(acCtrlHit);
+
+  // 4 Interactive AC Air Vents with metallic louver slats + subtle cool airflow streaks
+  const acVentZ = [-0.92, -0.02, 0.28, 0.96];
+  const acAirStreaks: Array<{ mesh: THREE.Mesh; baseX: number; baseY: number; baseZ: number; offset: number }> = [];
+  const acAirMatBase = new THREE.MeshBasicMaterial({
+    color: 0xc2eeff,
+    transparent: true,
+    opacity: 0.22,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const acAirGeo = new THREE.PlaneGeometry(0.14, 0.014);
+  acVentZ.forEach((vz, vi) => {
     const vent = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.072, 0.14), matteBlackMat);
     vent.position.set(1.97, 0.79, vz);
+    registerInteractable(vent, 'ac', 'AC Kabin · Klik untuk nyalakan/matikan');
     dashGroup.add(vent);
     [-0.018, 0.0, 0.018].forEach((vy) => {
       const fin = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.006, 0.12), chromeMat);
       fin.position.set(1.966, 0.79 + vy, vz);
       dashGroup.add(fin);
     });
+    for (let k = 0; k < 3; k++) {
+      const streak = new THREE.Mesh(acAirGeo, acAirMatBase.clone());
+      streak.rotation.y = Math.PI / 2;
+      streak.position.set(1.9, 0.79 + (k - 1) * 0.02, vz);
+      streak.visible = false;
+      dashGroup.add(streak);
+      acAirStreaks.push({
+        mesh: streak,
+        baseX: 1.92,
+        baseY: 0.79 + (k - 1) * 0.018,
+        baseZ: vz + (k - 1) * 0.026,
+        offset: (vi * 0.23 + k * 0.33) % 1,
+      });
+    }
   });
 
   // Digital Instrument Cluster inside hooded binnacle behind steering wheel
@@ -764,7 +1067,7 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     windowGroup.add(mullion);
   });
 
-  // Optical glass + wipeable rain condensation layer
+  // Optical glass: fixed left bay + sliding right bay inside aluminum frame track
   const glassMat = new THREE.MeshPhysicalMaterial({
     color: 0xdce8f4,
     roughness: 0.08,
@@ -774,22 +1077,58 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     depthWrite: false,
     clearcoat: 1.0,
   });
-  const glassPane = new THREE.Mesh(new THREE.PlaneGeometry(winW, winH), glassMat);
-  glassPane.position.set(0, 0, 0.01);
-  glassPane.renderOrder = 2;
-  windowGroup.add(glassPane);
+  const fixedLeftPane = new THREE.Mesh(new THREE.PlaneGeometry(winW / 2, winH), glassMat);
+  fixedLeftPane.position.set(-winW / 4, 0, 0.01);
+  fixedLeftPane.renderOrder = 2;
+  windowGroup.add(fixedLeftPane);
 
+  // Sliding right sash (retains aluminum side frame & chrome latch handle, glides behind fixed left bay)
+  const leftWinSlider = new THREE.Group();
+  leftWinSlider.position.set(winW / 4, 0, 0.02);
+  const slidingPane = new THREE.Mesh(new THREE.PlaneGeometry(winW / 2 - 0.02, winH - 0.02), glassMat);
+  slidingPane.renderOrder = 2;
+  leftWinSlider.add(slidingPane);
+  const slideFrameL = new THREE.Mesh(new THREE.BoxGeometry(0.032, winH - 0.01, 0.032), glassFrameMat);
+  slideFrameL.position.set(-winW / 4 + 0.02, 0, 0.005);
+  leftWinSlider.add(slideFrameL);
+  const slideFrameR = new THREE.Mesh(new THREE.BoxGeometry(0.028, winH - 0.01, 0.032), glassFrameMat);
+  slideFrameR.position.set(winW / 4 - 0.02, 0, 0.005);
+  leftWinSlider.add(slideFrameR);
+  const slideHandle = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.14, 0.042), chromeMat);
+  slideHandle.position.set(-winW / 4 + 0.055, -0.04, 0.032);
+  leftWinSlider.add(slideHandle);
+  registerInteractable(slideHandle, 'leftWindow', 'Jendela Geser Kiri · Klik untuk buka/tutup');
+  windowGroup.add(leftWinSlider);
+
+  // Wipeable rain condensation layer split across fixed left bay (UV 0..0.5) & sliding right sash (UV 0.5..1.0)
+  // so sliding the right pane open clears the rain condensation cleanly with the glass!
   const fogOverlayMat = new THREE.MeshBasicMaterial({
     map: glassPainter.texture,
     transparent: true,
     opacity: 0.92,
     depthWrite: false,
   });
-  const fogPane = new THREE.Mesh(new THREE.PlaneGeometry(winW - 0.04, winH - 0.04), fogOverlayMat);
-  fogPane.position.set(0, 0, 0.032);
+  const fogLeftGeo = new THREE.PlaneGeometry(winW / 2 - 0.02, winH - 0.04);
+  const fogLeftUv = fogLeftGeo.attributes.uv as THREE.BufferAttribute;
+  for (let i = 0; i < fogLeftUv.count; i++) {
+    fogLeftUv.setX(i, fogLeftUv.getX(i) * 0.5);
+  }
+  const fogPane = new THREE.Mesh(fogLeftGeo, fogOverlayMat);
+  fogPane.position.set(-winW / 4, 0, 0.038);
   fogPane.renderOrder = 3;
-  registerInteractable(fogPane, 'window', 'Window · Click/drag to wipe fog');
+  registerInteractable(fogPane, 'window', 'Jendela Kiri · Geser untuk lap kabut / klik untuk buka');
   windowGroup.add(fogPane);
+
+  const fogRightGeo = new THREE.PlaneGeometry(winW / 2 - 0.03, winH - 0.04);
+  const fogRightUv = fogRightGeo.attributes.uv as THREE.BufferAttribute;
+  for (let i = 0; i < fogRightUv.count; i++) {
+    fogRightUv.setX(i, 0.5 + fogRightUv.getX(i) * 0.5);
+  }
+  const fogPaneRight = new THREE.Mesh(fogRightGeo, fogOverlayMat);
+  fogPaneRight.position.set(0, 0, 0.012);
+  fogPaneRight.renderOrder = 3;
+  registerInteractable(fogPaneRight, 'window', 'Jendela Kiri · Geser untuk lap kabut / klik untuk buka');
+  leftWinSlider.add(fogPaneRight);
 
   // Brass curtain rod & pleated linen curtains
   const curtainRod = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, winW + 0.42, 12), brassMat);
@@ -833,11 +1172,31 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   sofaBase.receiveShadow = true;
   sofaGroup.add(sofaBase);
 
-  // Drawer pulls on sofa base
-  [-0.7, 0, 0.7].forEach((x) => {
+  // Articulated sliding base drawers under sofa (side drawers 0.25m, center drawer 0.16m clearing table pedestal)
+  const sofaDrawerGroups: THREE.Group[] = [];
+  [-0.7, 0, 0.7].forEach((x, idx) => {
+    const drw = new THREE.Group();
+    drw.position.set(x, 0.165, 0.0);
+    const front = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.24, 0.022), walnutMat);
+    front.position.set(0, 0, 0.365);
+    drw.add(front);
+    // Dark recessed drawer box body behind front panel
+    const boxBot = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.02, 0.34), darkCubbyMat);
+    boxBot.position.set(0, -0.095, 0.19);
+    drw.add(boxBot);
+    const boxL = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.18, 0.34), walnutMat);
+    boxL.position.set(-0.3, -0.01, 0.19);
+    drw.add(boxL);
+    const boxR = boxL.clone();
+    boxR.position.x = 0.3;
+    drw.add(boxR);
     const pull = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.018, 0.025), brassMat);
-    pull.position.set(x, 0.19, 0.37);
-    sofaGroup.add(pull);
+    pull.position.set(0, 0.025, 0.382);
+    drw.add(pull);
+    const hitTag = idx === 0 ? 'sofaDrawer0' : idx === 1 ? 'sofaDrawer1' : 'sofaDrawer2';
+    registerInteractable(front, hitTag, `Laci Sofa ${idx + 1} · Klik untuk buka/tutup`);
+    sofaGroup.add(drw);
+    sofaDrawerGroups.push(drw);
   });
 
   // Helper: softly rounded cushion geometry via ExtrudeGeometry bevel
@@ -1002,7 +1361,13 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   capArmPadGeo.rotateX(-Math.PI / 2);
   const capShellGeo = makeTaperedSeatBackGeo(0.38, 0.29, 0.41, 0.018);
 
-  function buildCaptainSeat(x: number, z: number, rotY: number, lowHeadrest: boolean) {
+  function buildCaptainSeat(
+    x: number,
+    z: number,
+    rotY: number,
+    lowHeadrest: boolean,
+    seatRole: 'passenger' | 'driver',
+  ) {
     const seat = new THREE.Group();
     seat.position.set(x, 0, z);
     seat.rotation.y = rotY;
@@ -1040,6 +1405,7 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     const back = new THREE.Mesh(lowHeadrest ? capBackLowGeo : capBackHighGeo, leatherMat);
     back.position.set(0, backH / 2 + 0.01, 0);
     back.castShadow = true;
+    back.userData.occluderSeat = seatRole;
     registerOccluder(back);
     backGroup.add(back);
 
@@ -1085,6 +1451,7 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     const headRest = new THREE.Mesh(capHeadrestGeo, leatherMat);
     headRest.position.set(0, hrLocalY + 0.02, 0.018);
     headRest.rotation.x = 0.18; // gentle forward ergonomic tilt
+    headRest.userData.occluderSeat = seatRole;
     registerOccluder(headRest);
     backGroup.add(headRest);
 
@@ -1104,13 +1471,15 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
       new THREE.MeshBasicMaterial({ visible: false }),
     );
     hit.position.y = 0.58;
-    registerInteractable(hit, 'passengerSeat', 'Passenger Seat · Click to sit');
+    const seatTag = seatRole === 'driver' ? 'driverSeat' : 'passengerSeat';
+    const seatLbl = seatRole === 'driver' ? 'Kursi Pengemudi · Klik untuk duduk' : 'Kursi Penumpang · Klik untuk duduk';
+    registerInteractable(hit, seatTag, seatLbl);
     seat.add(hit);
     vanGroup.add(seat);
   }
   // Both front captain seats face forward (+X) toward the windshield & highway
-  buildCaptainSeat(1.52, -0.34, Math.PI * 0.5, true);
-  buildCaptainSeat(1.52, 0.68, Math.PI * 0.5, false);
+  buildCaptainSeat(1.52, -0.34, Math.PI * 0.5, true, 'passenger');
+  buildCaptainSeat(1.52, 0.68, Math.PI * 0.5, false, 'driver');
 
   // --- WALNUT WOOD TABLE + INTERACTIVE DECOR ---
   const tableGroup = new THREE.Group();
@@ -1242,6 +1611,7 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
 
   const tvBezel = new THREE.Mesh(new THREE.BoxGeometry(1.24, 0.72, 0.045), matteBlackMat);
   tvBezel.castShadow = true;
+  registerInteractable(tvBezel, 'tv', 'TV · Klik untuk nyalakan/matikan');
   tvGroup.add(tvBezel);
   const tvRim = new THREE.Mesh(new THREE.BoxGeometry(1.26, 0.74, 0.018), brassMat);
   tvRim.position.z = 0.018;
@@ -1285,13 +1655,108 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   lipR.position.x = 0.606;
   tvGroup.add(lipR);
 
-  // Subtle TV stand / media console below TV
+  // Subtle TV stand / media console below TV — split internally into hinged cabinet doors (left/center) + built-in mini-fridge (right bay)
   const consoleCabinet = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.36, 0.36), walnutMat);
   consoleCabinet.position.set(-0.18, 0.18, 1.0);
   consoleCabinet.castShadow = true;
   consoleCabinet.receiveShadow = true;
   registerOccluder(consoleCabinet);
   vanGroup.add(consoleCabinet);
+
+  // Recessed console cabinet bays facing cabin aisle (-Z side, Z = 0.82)
+  const cabRecess = new THREE.Mesh(new THREE.BoxGeometry(1.16, 0.28, 0.04), darkCubbyMat);
+  cabRecess.position.set(-0.46, 0.18, 0.835);
+  vanGroup.add(cabRecess);
+  const cabShelfItem = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.09, 0.08), linenMat);
+  cabShelfItem.position.set(-0.68, 0.11, 0.822);
+  vanGroup.add(cabShelfItem);
+  const cabBowl = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.06, 0.065, 12), ceramicMat);
+  cabBowl.position.set(-0.22, 0.105, 0.822);
+  vanGroup.add(cabBowl);
+
+  const consoleDoorPivotL = new THREE.Group();
+  consoleDoorPivotL.position.set(-1.04, 0.18, 0.818);
+  const cDoorL = new THREE.Mesh(new THREE.BoxGeometry(0.57, 0.3, 0.02), walnutMat);
+  cDoorL.position.set(0.285, 0, 0);
+  consoleDoorPivotL.add(cDoorL);
+  const cPullL = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.08, 0.02), brassMat);
+  cPullL.position.set(0.52, 0.02, -0.016);
+  consoleDoorPivotL.add(cPullL);
+  registerInteractable(cDoorL, 'consoleDoor', 'Lemari Konsol · Klik untuk buka/tutup');
+  vanGroup.add(consoleDoorPivotL);
+
+  const consoleDoorPivotR = new THREE.Group();
+  consoleDoorPivotR.position.set(0.12, 0.18, 0.818);
+  const cDoorR = new THREE.Mesh(new THREE.BoxGeometry(0.57, 0.3, 0.02), walnutMat);
+  cDoorR.position.set(-0.285, 0, 0);
+  consoleDoorPivotR.add(cDoorR);
+  const cPullR = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.08, 0.02), brassMat);
+  cPullR.position.set(-0.52, 0.02, -0.016);
+  consoleDoorPivotR.add(cPullR);
+  registerInteractable(cDoorR, 'consoleDoor', 'Lemari Konsol · Klik untuk buka/tutup');
+  vanGroup.add(consoleDoorPivotR);
+
+  // Built-in Compact Camper Mini-Fridge (right bay X = +0.20..+0.68, facing -Z cabin aisle)
+  const fridgeGroup = new THREE.Group();
+  fridgeGroup.position.set(0.44, 0.18, 0.82);
+  vanGroup.add(fridgeGroup);
+  const fridgeInsideMat = new THREE.MeshStandardMaterial({
+    color: 0xe6f0f6,
+    emissive: 0x9cd8ff,
+    emissiveIntensity: 0.0,
+    roughness: 0.35,
+  });
+  const fridgeCavity = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.28, 0.045), fridgeInsideMat);
+  fridgeCavity.position.set(0, 0, 0.018);
+  fridgeGroup.add(fridgeCavity);
+  const fridgeShelf = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.012, 0.06), chromeMat);
+  fridgeShelf.position.set(0, 0.01, -0.008);
+  fridgeGroup.add(fridgeShelf);
+  // Two chilled drinks silhouettes inside fridge
+  const bottle1 = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.026, 0.026, 0.11, 10),
+    new THREE.MeshStandardMaterial({ color: 0x4b9384, roughness: 0.22, metalness: 0.2 }),
+  );
+  bottle1.position.set(-0.09, -0.065, -0.005);
+  fridgeGroup.add(bottle1);
+  const bottle2 = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.024, 0.024, 0.095, 10),
+    new THREE.MeshStandardMaterial({ color: 0xd98456, roughness: 0.28, metalness: 0.12 }),
+  );
+  bottle2.position.set(0.02, -0.072, -0.005);
+  fridgeGroup.add(bottle2);
+  const fridgeCarton = new THREE.Mesh(
+    new THREE.BoxGeometry(0.065, 0.1, 0.04),
+    new THREE.MeshStandardMaterial({ color: 0xf4f0e8, roughness: 0.6 }),
+  );
+  fridgeCarton.position.set(0.11, -0.07, -0.005);
+  fridgeGroup.add(fridgeCarton);
+  // Real cool-white interior LED PointLight switching ON when fridge door opens
+  const fridgeLight = new THREE.PointLight(0xd9f2ff, 0, 1.35, 1.7);
+  fridgeLight.position.set(0, 0.09, -0.09);
+  fridgeGroup.add(fridgeLight);
+
+  // Hinged fridge door on right edge (X = +0.24 local) swinging outward (-Z) via negative rotation.y
+  const fridgeDoorPivot = new THREE.Group();
+  fridgeDoorPivot.position.set(0.24, 0, -0.005);
+  const fridgeDoorPanel = new THREE.Mesh(
+    new THREE.BoxGeometry(0.48, 0.31, 0.024),
+    new THREE.MeshStandardMaterial({ color: 0x2c3035, roughness: 0.32, metalness: 0.72 }),
+  );
+  fridgeDoorPanel.position.set(-0.24, 0, 0);
+  fridgeDoorPivot.add(fridgeDoorPanel);
+  const fridgeGasket = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.28, 0.014), matteBlackMat);
+  fridgeGasket.position.set(-0.24, 0, 0.012);
+  fridgeDoorPivot.add(fridgeGasket);
+  const fridgeHandle = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.13, 0.028), chromeMat);
+  fridgeHandle.position.set(-0.42, 0.01, -0.022);
+  fridgeDoorPivot.add(fridgeHandle);
+  const fridgeStatusLedMat = new THREE.MeshBasicMaterial({ color: 0x61b9e8 });
+  const fridgeLed = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.01, 0.008), fridgeStatusLedMat);
+  fridgeLed.position.set(-0.08, 0.115, -0.014);
+  fridgeDoorPivot.add(fridgeLed);
+  registerInteractable(fridgeDoorPanel, 'fridge', 'Kulkas · Klik untuk buka/tutup');
+  fridgeGroup.add(fridgeDoorPivot);
 
   // --- RADIO & DUAL SPEAKERS on console ---
   const radioGroup = new THREE.Group();
@@ -1465,9 +1930,66 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   fairyInst.computeBoundingSphere();
   vanGroup.add(fairyInst);
 
+  // Warm concealed Ambient LED strip diffusers tucked neatly under both upper ceiling coves
+  const ambientLedMat = new THREE.MeshBasicMaterial({
+    color: 0xffb168,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+  });
+  const ledStripGeo = new THREE.BoxGeometry(3.55, 0.014, 0.022);
+  const ledStripLeft = new THREE.Mesh(ledStripGeo, ambientLedMat);
+  ledStripLeft.position.set(-0.1, 1.965, -1.11);
+  const ledStripRight = new THREE.Mesh(ledStripGeo, ambientLedMat);
+  ledStripRight.position.set(-0.1, 1.965, 1.11);
+  vanGroup.add(ledStripLeft, ledStripRight);
+
   // --- OUTDOOR REALISTIC WORLDS (5 biomes + sky dome + rain + storm lightning) ---
   const outdoorWorld = buildOutdoorWorlds(tex, maxAnisotropy, isSoftwareGl);
   scene.add(outdoorWorld.root);
+
+  // --- CAMPING SITE 3D PROPS (grounded clearing, chairs, table, lantern, campfire, rest area shelter, stars) ---
+  const campingSite = buildCampingSite();
+  scene.add(campingSite.root);
+
+  // --- EXTERIOR CAMPER VAN LIGHTS (awning porch strip over side door + twin headlights illuminating clearing) ---
+  const awningStripMat = new THREE.MeshBasicMaterial({
+    color: 0xffc680,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+  });
+  const awningStrip = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.025, 0.032), awningStripMat);
+  awningStrip.position.set(1.02, 1.96, 1.33);
+  vanGroup.add(awningStrip);
+
+  const porchLight = new THREE.PointLight(0xffb970, 0, 10, 1.6);
+  porchLight.position.set(1.25, 1.75, 1.95);
+  vanGroup.add(porchLight);
+
+  const headlightLeft = new THREE.PointLight(0xfff1d4, 0, 14, 1.5);
+  headlightLeft.position.set(2.95, -0.15, -0.62);
+  const headlightRight = new THREE.PointLight(0xfff1d4, 0, 14, 1.5);
+  headlightRight.position.set(2.95, -0.15, 0.62);
+  const headlightWash = new THREE.PointLight(0xffe9c2, 0, 16, 1.35);
+  headlightWash.position.set(5.4, 0.15, 0.15);
+  vanGroup.add(headlightLeft, headlightRight, headlightWash);
+
+  const beamConeMat = new THREE.MeshBasicMaterial({
+    color: 0xffe8bf,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+  });
+  const beamGeo = new THREE.ConeGeometry(1.25, 6.2, 14, 1, true);
+  beamGeo.rotateZ(Math.PI / 2);
+  const beamL = new THREE.Mesh(beamGeo, beamConeMat);
+  beamL.position.set(5.4, -0.22, -0.62);
+  const beamR = new THREE.Mesh(beamGeo, beamConeMat);
+  beamR.position.set(5.4, -0.22, 0.62);
+  vanGroup.add(beamL, beamR);
 
   // Dynamic state holders
   let curEnv: EnvironmentPreset = 'mountain';
@@ -1491,6 +2013,18 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     activeMediaId: null,
     activeMediaPage: 1,
   };
+  let curCabin: CabinInteractState = {
+    ...DEFAULT_CABIN_STATE,
+    overheadDoorsOpen: [...DEFAULT_CABIN_STATE.overheadDoorsOpen] as [boolean, boolean, boolean],
+    sofaDrawersOpen: [...DEFAULT_CABIN_STATE.sofaDrawersOpen] as [boolean, boolean, boolean],
+  };
+  let curRestMode: RestModeState = createInitialRestModeState();
+  let curCamping: CampingState = createInitialCampingState();
+  let smoothExtLights = 0;
+  let smoothCampBias = 0;
+  const _campSkyTint = new THREE.Color();
+  const _campKeyCol = new THREE.Color();
+  let curSelectedTarget: string | null = null;
   let videoTexture: THREE.VideoTexture | null = null;
   let activeVideoEl: HTMLVideoElement | null = null;
   let mediaTexture: THREE.Texture | null = null;
@@ -1499,6 +2033,21 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   let lastGlassPaint = 0;
   let baseKeyInt = TIME_PALETTES.night.keyInt;
   let baseHemiInt = TIME_PALETTES.night.hemiInt;
+  let baseWinBounceInt = 0.72;
+  let basePendantInt = 2.45;
+  let baseSconceInt = 1.05;
+  let baseLampGlowInt = 1.9;
+  let baseCabinFillInt = 0.58;
+  let smoothPendantMul = 1;
+  let smoothSconceMul = 1;
+  let smoothAmbientLed = 0;
+  let smoothWarmShift = 0;
+  let smoothRestExtDim = 1;
+  const _basePendantCol = new THREE.Color(0xffb878);
+  const _sleepWarmCol = new THREE.Color(0xff8e3c);
+  const _fairyOnCol = new THREE.Color(0xffd08a);
+  const _fairyOffCol = new THREE.Color(0x5c4a38);
+  const _fairySleepCol = new THREE.Color(0xffa758);
   let thunderHandler: ((delayMs: number) => void) | null = null;
 
   function setThunderHandler(cb: ((delayMs: number) => void) | null) {
@@ -1514,6 +2063,10 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     window: WindowState;
     table: TableState;
     tv: TVState;
+    cabin?: CabinInteractState;
+    restMode?: RestModeState;
+    camping?: CampingState;
+    selectedTarget?: string | null;
     screenVideoEl?: HTMLVideoElement | null;
     mediaImageEl?: HTMLImageElement | null;
   }) {
@@ -1525,6 +2078,25 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     curWindow = params.window;
     curTable = params.table;
     curTv = params.tv;
+    if (params.cabin) {
+      curCabin = params.cabin;
+    }
+    if (params.restMode) {
+      curRestMode = params.restMode;
+    }
+    if (params.camping) {
+      curCamping = params.camping;
+      campingSite.updateState(curCamping);
+    }
+    curSelectedTarget = params.selectedTarget ?? null;
+
+    // Sync instant visual indicators for control panel, cup holder, AC LED, and fridge status
+    travelCupGroup.visible = curCabin.cupPlaced;
+    acLedMat.color.setHex(curCabin.acOn ? 0x5be1ff : 0x3b444c);
+    cpLedLampMat.color.setHex(curLamp.isOn ? 0xe8a468 : 0x3b444c);
+    cpLedAcMat.color.setHex(curCabin.acOn ? 0x5be1ff : 0x3b444c);
+    cpLedFridgeMat.color.setHex(curCabin.fridgeOpen ? 0xa3ecff : 0x3b444c);
+    cpLedDoorMat.color.setHex(curCabin.sideDoorOpen ? 0xf2c17d : 0x3b444c);
 
     outdoorWorld.applyEnvironment(curEnv, curTime, curWindow.rainIntensity, curRainPreset);
     const framePal = outdoorWorld.updateFrame(0, 0).skyPalette;
@@ -1541,16 +2113,21 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
 
     // Cooler rainy moonlight bounce entering window vs warm cozy cabin interior
     windowBounce.color.setHex(curTime === 'day' ? 0xc6dcf0 : curTime === 'evening' ? 0xc89a8e : 0x6f99ca);
-    windowBounce.intensity = (curTime === 'day' ? 1.05 : curTime === 'evening' ? 0.85 : 0.72) * (0.72 + curWindow.rainIntensity * 0.25);
+    baseWinBounceInt = (curTime === 'day' ? 1.05 : curTime === 'evening' ? 0.85 : 0.72) * (0.72 + curWindow.rainIntensity * 0.25);
+    windowBounce.intensity = baseWinBounceInt;
 
-    // Warmth tint on pendant light
-    const warmColor = new THREE.Color(0xfff0dd).lerp(new THREE.Color(0xff9d4a), curLamp.warmth);
-    pendantLight.color.copy(warmColor);
+    // Warmth tint on pendant light (baseline preserved so Sleep/Relax smoothly blend & restore)
+    _basePendantCol.setHex(0xfff0dd).lerp(_sleepWarmCol, curLamp.warmth);
     const rainWarmBoost = 1 + curWindow.rainIntensity * 0.12;
-    pendantLight.intensity = curLamp.isOn ? 2.45 * curLamp.intensity * rainWarmBoost : 0.1;
-    sconceLight.intensity = curLamp.isOn ? 1.05 * curLamp.intensity * rainWarmBoost : 0.08;
-    lampGlowMat.emissiveIntensity = curLamp.isOn ? 1.9 * curLamp.intensity : 0.08;
-    fairyGlowMat.color.setHex(curLamp.isOn ? 0xffd08a : 0x5c4a38);
+    basePendantInt = curLamp.isOn ? 2.45 * curLamp.intensity * rainWarmBoost : 0.1;
+    baseSconceInt = curLamp.isOn ? 1.05 * curLamp.intensity * rainWarmBoost : 0.08;
+    baseLampGlowInt = curLamp.isOn ? 1.9 * curLamp.intensity : 0.08;
+    baseCabinFillInt = curLamp.isOn ? 0.58 : 0.14;
+    pendantLight.color.copy(_basePendantCol);
+    pendantLight.intensity = basePendantInt * smoothPendantMul;
+    sconceLight.intensity = baseSconceInt * smoothSconceMul;
+    lampGlowMat.emissiveIntensity = baseLampGlowInt * smoothPendantMul;
+    fairyGlowMat.color.copy(curLamp.isOn || smoothAmbientLed > 0.15 ? _fairyOnCol : _fairyOffCol);
 
     // Table lantern & steam
     candleFlame.visible = curTable.lanternOn;
@@ -1561,8 +2138,13 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
     curtainLeft.position.x = -winW / 2 - 0.14 + (1 - curWindow.curtainOpen) * 0.55;
     curtainRight.position.x = winW / 2 + 0.14 - (1 - curWindow.curtainOpen) * 0.55;
 
-    // TV texture routing: screen share > media image > dynamic canvas
-    if (curTv.mode === 'screen' && params.screenVideoEl && params.screenVideoEl.readyState >= 2) {
+    // TV texture routing: powered off -> dark standby; powered on -> screen share > media image > dynamic canvas
+    if (!curCabin.tvPowerOn) {
+      tvScreenMat.map = tvCanvasTex;
+      tvScreenMat.emissiveMap = tvCanvasTex;
+      tvScreenMat.emissiveIntensity = 0.04;
+      lastTvPaint = -10; // trigger immediate redraw of dark standby frame
+    } else if (curTv.mode === 'screen' && params.screenVideoEl && params.screenVideoEl.readyState >= 2) {
       if (activeVideoEl !== params.screenVideoEl) {
         videoTexture?.dispose();
         videoTexture = new THREE.VideoTexture(params.screenVideoEl);
@@ -1616,23 +2198,90 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
   function updateFrame(dt: number, elapsed: number, travel?: TravelState | null) {
     const outRes = outdoorWorld.updateFrame(dt, elapsed, travel);
     const pal = outRes.skyPalette;
-    (scene.background as THREE.Color).setHex(pal.fog);
-    (scene.fog as THREE.FogExp2).color.setHex(pal.fog);
-    (scene.fog as THREE.FogExp2).density = outRes.effectiveFogDensity;
-    baseHemiInt = pal.hemiInt;
-    baseKeyInt = pal.keyInt;
+    const campBias = getCampingTimeLightingBias(curCamping.timePreset);
+    const campDamp = isSoftwareGl ? 1 : 1 - Math.exp(-1.9 * Math.max(0.001, dt));
+    smoothCampBias += ((curCamping.active ? 1 : 0) - smoothCampBias) * campDamp;
+    _campSkyTint.setHex(pal.fog);
+    if (smoothCampBias > 0.01) {
+      _campSkyTint.lerp(new THREE.Color(campBias.horizonTintHex), campBias.horizonTintStrength * smoothCampBias * 0.55);
+    }
+    (scene.background as THREE.Color).copy(_campSkyTint);
+    (scene.fog as THREE.FogExp2).color.copy(_campSkyTint);
+    (scene.fog as THREE.FogExp2).density =
+      outRes.effectiveFogDensity * (1 + (campBias.fogMul - 1) * smoothCampBias);
+    baseHemiInt = pal.hemiInt * (1 + (campBias.hemiMul - 1) * smoothCampBias);
+    baseKeyInt = pal.keyInt * (1 + (campBias.keyMul - 1) * smoothCampBias);
     hemiLight.color.setHex(pal.hemiSky);
     hemiLight.groundColor.setHex(pal.hemiGround);
-    outdoorKey.color.setHex(pal.keyColor);
+    _campKeyCol.setHex(pal.keyColor);
+    if (smoothCampBias > 0.01) {
+      _campKeyCol.lerp(new THREE.Color(campBias.keyColorHex), smoothCampBias * 0.65);
+    }
+    outdoorKey.color.copy(_campKeyCol);
+
+    // Update 3D camping props, campfire flickering, embers, and stars
+    campingSite.updateFrame(dt, elapsed, isSoftwareGl);
+
+    // Exterior van lights (awning porch + front headlights)
+    const extTarget = curCamping.active && curCamping.exteriorLightsOn ? 1 : 0;
+    smoothExtLights += (extTarget - smoothExtLights) * (isSoftwareGl ? 1 : 1 - Math.exp(-5.0 * Math.max(0.001, dt)));
+    awningStripMat.opacity = smoothExtLights * 0.92;
+    porchLight.intensity = smoothExtLights * 2.15;
+    headlightLeft.intensity = smoothExtLights * 1.4;
+    headlightRight.intensity = smoothExtLights * 1.4;
+    headlightWash.intensity = smoothExtLights * 1.85;
+    const beamOp = smoothExtLights * (curCamping.timePreset === 'afternoon' ? 0.03 : 0.095);
+    beamConeMat.opacity = beamOp;
+    beamL.visible = beamOp > 0.005;
+    beamR.visible = beamOp > 0.005;
+
+    // Gentle engine idle micro-rumble when parked with engine ON (quiet & still when OFF)
+    if (curCamping.active && curCamping.phase === 'parked' && curCamping.engineOn) {
+      vanGroup.position.y = Math.sin(elapsed * 28.0) * 0.0014 + Math.cos(elapsed * 41.0) * 0.0008;
+    } else if (!travel || travel.speedMps < 0.05) {
+      vanGroup.position.y *= Math.exp(-dt * 8);
+    }
+
+    // Smoothly blend Sleep & Relax Mode cabin lighting (gradual dimming, warm cove LEDs, gentle exterior soften)
+    const restTarget = computeRestLightingTargets(curRestMode);
+    const restDamp = isSoftwareGl ? 1 : 1 - Math.exp(-2.15 * Math.max(0.001, dt));
+    smoothPendantMul += (restTarget.pendantMul - smoothPendantMul) * restDamp;
+    smoothSconceMul += (restTarget.sconceMul - smoothSconceMul) * restDamp;
+    smoothAmbientLed += (restTarget.ambientLedInt - smoothAmbientLed) * restDamp;
+    smoothWarmShift += (restTarget.warmShift - smoothWarmShift) * restDamp;
+    smoothRestExtDim += (restTarget.exteriorDim - smoothRestExtDim) * restDamp;
+
+    pendantLight.intensity = basePendantInt * smoothPendantMul;
+    sconceLight.intensity = baseSconceInt * smoothSconceMul;
+    lampGlowMat.emissiveIntensity = baseLampGlowInt * smoothPendantMul;
+    pendantLight.color.copy(_basePendantCol).lerp(_sleepWarmCol, smoothWarmShift * 0.72);
+    cabinFill.intensity = baseCabinFillInt * (0.35 + smoothPendantMul * 0.65);
+
+    const ledPulse = 1 + Math.sin(elapsed * 0.85) * 0.04;
+    ambientLedLeft.intensity = smoothAmbientLed * 0.78 * ledPulse;
+    ambientLedRight.intensity = smoothAmbientLed * 0.72 * ledPulse;
+    ambientLedMat.opacity = Math.min(0.88, smoothAmbientLed * 0.85);
+    if (curRestMode.mode !== 'off' && restTarget.forceFairyOn) {
+      fairyGlowMat.color.copy(_fairySleepCol);
+    } else {
+      fairyGlowMat.color.copy(curLamp.isOn ? _fairyOnCol : _fairyOffCol);
+    }
+
+    // Smoothly dim exterior daylight/sky bounce while physically inside the mountain tunnel OR resting calmly
+    const tf = outRes.tunnelFactor ?? 0;
+    const extDim = (1 - tf * 0.84) * smoothRestExtDim;
+    const hemiDim = (1 - tf * 0.78) * (0.3 + smoothRestExtDim * 0.7);
+    const winDim = (1 - tf * 0.8) * (0.38 + smoothRestExtDim * 0.62);
 
     // Smooth storm lightning exterior illumination boost + delayed thunder sound
-    if (outRes.lightningBoost > 0.01) {
-      outdoorKey.intensity = baseKeyInt + outRes.lightningBoost * 2.2;
-      hemiLight.intensity = baseHemiInt + outRes.lightningBoost * 0.95;
-      windowBounce.intensity = 0.9 + outRes.lightningBoost * 1.4;
+    if (outRes.lightningBoost > 0.01 && tf < 0.5) {
+      outdoorKey.intensity = (baseKeyInt + outRes.lightningBoost * 2.2) * extDim;
+      hemiLight.intensity = (baseHemiInt + outRes.lightningBoost * 0.95) * hemiDim;
+      windowBounce.intensity = (0.9 + outRes.lightningBoost * 1.4) * winDim;
     } else {
-      outdoorKey.intensity = baseKeyInt;
-      hemiLight.intensity = baseHemiInt;
+      outdoorKey.intensity = baseKeyInt * extDim;
+      hemiLight.intensity = baseHemiInt * hemiDim;
+      windowBounce.intensity = baseWinBounceInt * winDim;
     }
     if (outRes.thunderDelayMs !== null && thunderHandler) {
       thunderHandler(outRes.thunderDelayMs);
@@ -1694,8 +2343,92 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
       glassPainter.update(glassInterval, curWindow.fogLevel, curWindow.rainIntensity, curWindow.clearedPatches, rCfg.windStrength);
     }
 
+    // Smooth articulated animations for camper doors, windows, cabinets, drawers, glovebox, fridge, and AC airflow
+    const mechDamp = isSoftwareGl ? 1 : 1 - Math.exp(-7.5 * dt);
+    const fastDamp = isSoftwareGl ? 1 : 1 - Math.exp(-10 * dt);
+
+    // 1. Side camper door (hinge swings outward +Z cleanly)
+    const targetSideDoor = curCabin.sideDoorOpen ? CABIN_LIMITS.sideDoorOpenRad : 0;
+    sideDoorPivot.rotation.y += (targetSideDoor - sideDoorPivot.rotation.y) * mechDamp;
+
+    // 2. Left panoramic sliding glass sash inside aluminum track
+    const targetSlideX = winW / 4 + (curCabin.leftWindowOpen ? CABIN_LIMITS.leftWindowSlideX : 0);
+    leftWinSlider.position.x += (targetSlideX - leftWinSlider.position.x) * mechDamp;
+
+    // 3. Right forward roll-down glass & left cab roll-down glass (descend into lower wall pocket)
+    const targetRWinY = curCabin.rightWindowOpen ? CABIN_LIMITS.rightWindowDropY : 0;
+    rightWinSash.position.y += (targetRWinY - rightWinSash.position.y) * mechDamp;
+    const targetCabWinY = 1.31 + (curCabin.cabWindowOpen ? CABIN_LIMITS.cabWindowDropY : 0);
+    leftCabWinSash.position.y += (targetCabWinY - leftCabWinSash.position.y) * mechDamp;
+
+    // 4. Overhead flip-up storage doors
+    for (let i = 0; i < 3; i++) {
+      const targetOv = curCabin.overheadDoorsOpen[i] ? CABIN_LIMITS.overheadOpenRad : 0;
+      overheadDoorPivots[i].rotation.x += (targetOv - overheadDoorPivots[i].rotation.x) * mechDamp;
+    }
+
+    // 5. Sofa sliding base drawers (center drawer stops shorter to clear coffee table base)
+    for (let i = 0; i < 3; i++) {
+      const maxSlide = i === 1 ? CABIN_LIMITS.sofaDrawerCenterSlideZ : CABIN_LIMITS.sofaDrawerSideSlideZ;
+      const targetZ = curCabin.sofaDrawersOpen[i] ? maxSlide : 0;
+      sofaDrawerGroups[i].position.z += (targetZ - sofaDrawerGroups[i].position.z) * mechDamp;
+    }
+
+    // 6. Passenger glovebox tilt-down door
+    const targetGlove = curCabin.gloveboxOpen ? CABIN_LIMITS.gloveboxOpenRad : 0;
+    glovePivot.rotation.z += (targetGlove - glovePivot.rotation.z) * mechDamp;
+
+    // 7. Console twin cabinet doors (swing OUTWARD -Z into cabin aisle)
+    const targetCabL = curCabin.consoleDoorsOpen ? CABIN_LIMITS.consoleDoorOpenRad : 0;
+    const targetCabR = curCabin.consoleDoorsOpen ? -CABIN_LIMITS.consoleDoorOpenRad : 0;
+    consoleDoorPivotL.rotation.y += (targetCabL - consoleDoorPivotL.rotation.y) * mechDamp;
+    consoleDoorPivotR.rotation.y += (targetCabR - consoleDoorPivotR.rotation.y) * mechDamp;
+
+    // 8. Built-in mini-fridge door + dynamic interior LED light
+    const targetFridge = curCabin.fridgeOpen ? CABIN_LIMITS.fridgeOpenRad : 0;
+    fridgeDoorPivot.rotation.y += (targetFridge - fridgeDoorPivot.rotation.y) * mechDamp;
+    const fridgeOpenRatio = Math.min(1, Math.max(0, Math.abs(fridgeDoorPivot.rotation.y / CABIN_LIMITS.fridgeOpenRad)));
+    fridgeLight.intensity += (fridgeOpenRatio * CABIN_LIMITS.fridgeInteriorLightIntensity - fridgeLight.intensity) * fastDamp;
+    fridgeInsideMat.emissiveIntensity = fridgeOpenRatio * 0.95;
+
+    // 9. AC subtle cool airflow streak ribbons drifting backward (-X) from all 4 vents
+    for (let i = 0; i < acAirStreaks.length; i++) {
+      const st = acAirStreaks[i];
+      st.mesh.visible = curCabin.acOn;
+      if (curCabin.acOn) {
+        const p = (elapsed * 1.15 + st.offset) % 1;
+        st.mesh.position.set(st.baseX - p * 0.42, st.baseY - Math.sin(p * Math.PI) * 0.025, st.baseZ);
+        const s = 0.7 + p * 0.8;
+        st.mesh.scale.set(s, 1, 1);
+        (st.mesh.material as THREE.MeshBasicMaterial).opacity = Math.sin(p * Math.PI) * 0.34;
+      }
+    }
+
+    // 10. Subtle selection indicator ring positioned on selected interactable object
+    if (curSelectedTarget && interactablesByTag.has(curSelectedTarget)) {
+      const selObj = interactablesByTag.get(curSelectedTarget)!;
+      selObj.getWorldPosition(selectRing.position);
+      selectRing.position.y += 0.04;
+      selectRing.visible = true;
+      const pulse = 1 + Math.sin(elapsed * 4.2) * 0.08;
+      selectRing.scale.set(pulse, pulse, 1);
+      // Billboard ring to point slightly up/towards cabin center so it reads softly from any POV
+      selectRing.rotation.set(0, Math.atan2(-selectRing.position.x, -selectRing.position.z), 0);
+    } else {
+      selectRing.visible = false;
+    }
+
     // Throttle TV standby canvas redraw
-    if (curTv.mode !== 'screen' && curTv.mode !== 'media' && elapsed - lastTvPaint > 0.6) {
+    if (!curCabin.tvPowerOn && elapsed - lastTvPaint > 0.6) {
+      lastTvPaint = elapsed;
+      tvCtx.fillStyle = '#070606';
+      tvCtx.fillRect(0, 0, 640, 360);
+      tvCtx.fillStyle = 'rgba(232, 164, 104, 0.32)';
+      tvCtx.beginPath();
+      tvCtx.arc(606, 336, 4, 0, Math.PI * 2);
+      tvCtx.fill();
+      tvCanvasTex.needsUpdate = true;
+    } else if (curCabin.tvPowerOn && curTv.mode !== 'screen' && curTv.mode !== 'media' && elapsed - lastTvPaint > 0.6) {
       lastTvPaint = elapsed;
       paintTvStandby(
         tvCtx,
@@ -1784,6 +2517,7 @@ export function buildVanScene(maxAnisotropy: number, isSoftwareGl: boolean): Van
 
   function dispose() {
     outdoorWorld.dispose();
+    campingSite.dispose();
     tex.dispose();
     glassPainter.dispose();
     tvCanvasTex.dispose();

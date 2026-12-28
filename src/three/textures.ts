@@ -55,6 +55,13 @@ export interface ProceduralTextureSet {
   infotainmentMap: THREE.CanvasTexture;
   mistTex: THREE.CanvasTexture;
   contactShadow: THREE.CanvasTexture;
+  rockCliffMap: THREE.CanvasTexture;
+  rockCliffBump: THREE.CanvasTexture;
+  waterFlowMap: THREE.CanvasTexture;
+  sidewalkMap: THREE.CanvasTexture;
+  stuccoMap: THREE.CanvasTexture;
+  paddyMap: THREE.CanvasTexture;
+  plantationGroundMap: THREE.CanvasTexture;
   dispose: () => void;
 }
 
@@ -514,8 +521,22 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     hwCtx.fillStyle = `rgb(${v + 6}, ${v + 2}, ${v - 4})`;
     hwCtx.fillRect(x, y, 2, 2);
   }
+  // Subtle asphalt repair patches & hairline tar cracks for semi-realistic weathered depth
+  hwCtx.fillStyle = 'rgba(26, 28, 32, 0.36)';
+  hwCtx.fillRect(68, 120, 74, 58);
+  hwCtx.fillRect(320, 318, 92, 66);
+  hwCtx.strokeStyle = 'rgba(18, 19, 22, 0.55)';
+  hwCtx.lineWidth = 2;
+  hwCtx.beginPath();
+  hwCtx.moveTo(40, 180);
+  hwCtx.lineTo(120, 192);
+  hwCtx.lineTo(188, 174);
+  hwCtx.moveTo(270, 360);
+  hwCtx.lineTo(340, 344);
+  hwCtx.lineTo(418, 368);
+  hwCtx.stroke();
   // Crisp white solid edge lines
-  hwCtx.fillStyle = 'rgba(232, 228, 218, 0.86)';
+  hwCtx.fillStyle = 'rgba(232, 228, 218, 0.88)';
   hwCtx.fillRect(0, 48, 512, 9);
   hwCtx.fillRect(0, 455, 512, 9);
   // Crisp dashed warm-amber center highway markings (runs along X!)
@@ -629,6 +650,113 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   infotainmentMap.anisotropy = Math.max(1, maxAnisotropy);
   infotainmentMap.needsUpdate = true;
 
+  // 20. Layered Rock Cliff Texture & Bump (mountain cliffs, tunnel portals, gorge walls)
+  const [rcC, rcCtx] = makeCanvas(512, 512);
+  const [rcB, rcbCtx] = makeCanvas(512, 512);
+  rcCtx.fillStyle = '#4e5256';
+  rcCtx.fillRect(0, 0, 512, 512);
+  rcbCtx.fillStyle = '#808080';
+  rcbCtx.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 48; i++) {
+    const y = (i / 48) * 512;
+    const h = 8 + (i % 5) * 4;
+    const v = 64 + ((i * 23) % 34);
+    rcCtx.fillStyle = `rgb(${v + (i % 3 === 0 ? 8 : 0)}, ${v + 2}, ${v + 4})`;
+    rcCtx.fillRect(0, y, 512, h);
+    rcCtx.fillStyle = 'rgba(24, 26, 28, 0.42)';
+    rcCtx.fillRect(0, y + h - 2, 512, 2);
+    const bv = 90 + ((i * 37) % 85);
+    rcbCtx.fillStyle = `rgb(${bv},${bv},${bv})`;
+    rcbCtx.fillRect(0, y, 512, h);
+  }
+  for (let i = 0; i < 900; i++) {
+    const x = (i * 157) % 512;
+    const y = (i * 89) % 512;
+    const d = (i % 2 === 0 ? 1 : -1) * 18;
+    rcCtx.fillStyle = `rgba(${80 + d}, ${82 + d}, ${84 + d}, 0.28)`;
+    rcCtx.fillRect(x, y, 6 + (i % 10), 3 + (i % 5));
+    // Subtle moss pockets
+    if (i % 11 === 0) {
+      rcCtx.fillStyle = 'rgba(54, 78, 44, 0.34)';
+      rcCtx.fillRect(x, y, 10 + (i % 12), 4 + (i % 4));
+    }
+  }
+  const rockCliffMap = finalizeTexture(rcC, true, 2, 2, maxAnisotropy);
+  const rockCliffBump = finalizeTexture(rcB, false, 2, 2, maxAnisotropy);
+
+  // 21. Flowing Waterfall Foam & Streak Texture
+  const [wfC, wfCtx] = makeCanvas(256, 512);
+  const wfGrad = wfCtx.createLinearGradient(0, 0, 256, 0);
+  wfGrad.addColorStop(0, '#5d8ca8');
+  wfGrad.addColorStop(0.5, '#9bc6de');
+  wfGrad.addColorStop(1, '#5d8ca8');
+  wfCtx.fillStyle = wfGrad;
+  wfCtx.fillRect(0, 0, 256, 512);
+  for (let i = 0; i < 120; i++) {
+    const x = (i * 43) % 256;
+    const y = (i * 71) % 512;
+    const len = 48 + (i % 5) * 32;
+    const alpha = 0.22 + (i % 4) * 0.14;
+    wfCtx.fillStyle = `rgba(238, 248, 255, ${alpha})`;
+    wfCtx.fillRect(x, y, 3 + (i % 6), len);
+    if (y + len > 512) wfCtx.fillRect(x, y - 512, 3 + (i % 6), len);
+  }
+  const waterFlowMap = finalizeTexture(wfC, true, 1, 1, maxAnisotropy);
+
+  // 22. Urban Concrete Sidewalk Paving Blocks
+  const [swC, swCtx] = makeCanvas(256, 256);
+  swCtx.fillStyle = '#7e8185';
+  swCtx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 64) {
+    for (let x = 0; x < 256; x += 64) {
+      const shade = 118 + (((x + y) * 7) % 18);
+      swCtx.fillStyle = `rgb(${shade}, ${shade + 1}, ${shade + 3})`;
+      swCtx.fillRect(x + 2, y + 2, 60, 60);
+    }
+  }
+  const sidewalkMap = finalizeTexture(swC, true, 8, 1, maxAnisotropy);
+
+  // 23. Warm Plaster / Stucco Wall (Village & Suburban homes, warungs, bengkel)
+  const [stC, stCtx] = makeCanvas(256, 256);
+  stCtx.fillStyle = '#d8cec0';
+  stCtx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 1800; i++) {
+    const x = (i * 83) % 256;
+    const y = (i * 127) % 256;
+    const v = 202 + (i % 26) - 13;
+    stCtx.fillStyle = `rgba(${v}, ${v - 8}, ${v - 18}, 0.25)`;
+    stCtx.fillRect(x, y, 4, 4);
+  }
+  const stuccoMap = finalizeTexture(stC, true, 2, 1, maxAnisotropy);
+
+  // 24. Rice Paddy Terrace Texture (rows of lush rice over glinting shallow water)
+  const [pdC, pdCtx] = makeCanvas(256, 256);
+  pdCtx.fillStyle = '#475c3c';
+  pdCtx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 16) {
+    pdCtx.fillStyle = 'rgba(72, 98, 110, 0.35)';
+    pdCtx.fillRect(0, y, 256, 7);
+    pdCtx.fillStyle = y % 32 === 0 ? '#5c7c39' : '#6c8d3f';
+    pdCtx.fillRect(0, y + 7, 256, 7);
+    for (let x = 0; x < 256; x += 12) {
+      pdCtx.fillStyle = 'rgba(132, 162, 72, 0.55)';
+      pdCtx.fillRect(x + (y % 7), y + 5, 3, 9);
+    }
+  }
+  const paddyMap = finalizeTexture(pdC, true, 2, 2, maxAnisotropy);
+
+  // 25. Tropical Plantation Soil & Fallen Mulch Texture
+  const [plC, plCtx] = makeCanvas(256, 256);
+  plCtx.fillStyle = '#4f3d2b';
+  plCtx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 1600; i++) {
+    const x = (i * 109) % 256;
+    const y = (i * 73) % 256;
+    plCtx.fillStyle = i % 5 === 0 ? 'rgba(66, 92, 42, 0.34)' : i % 2 === 0 ? 'rgba(92, 68, 46, 0.38)' : 'rgba(54, 40, 28, 0.35)';
+    plCtx.fillRect(x, y, 4 + (i % 4), 2 + (i % 3));
+  }
+  const plantationGroundMap = finalizeTexture(plC, true, 3, 3, maxAnisotropy);
+
   return {
     floorMap,
     floorBump,
@@ -659,6 +787,13 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     infotainmentMap,
     mistTex,
     contactShadow,
+    rockCliffMap,
+    rockCliffBump,
+    waterFlowMap,
+    sidewalkMap,
+    stuccoMap,
+    paddyMap,
+    plantationGroundMap,
     dispose: () => {
       [
         floorMap, floorBump, walnutMap, walnutBump, slatMap, slatBump,
@@ -667,6 +802,8 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
         gravelMap, barkMap, barkBump, sidingMap, cityFacadeMap,
         cityFacadeEmissive, highwayRoadMap, headlinerMap, dashClusterMap,
         infotainmentMap, mistTex, contactShadow,
+        rockCliffMap, rockCliffBump, waterFlowMap, sidewalkMap,
+        stuccoMap, paddyMap, plantationGroundMap,
       ].forEach((t) => t.dispose());
     },
   };

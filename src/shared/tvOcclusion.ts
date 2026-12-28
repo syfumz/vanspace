@@ -126,3 +126,56 @@ export function polygonMayOverlapRect(poly: Point2D[], width: number, height: nu
   }
   return maxX >= 0 && minX <= width && maxY >= 0 && minY <= height;
 }
+
+export interface ProjectedCornerSample {
+  uv: Point2D;
+  /** View-space Z coordinate (negative in front of a standard right-handed camera). */
+  camZ: number;
+}
+
+/**
+ * Filters projected 3D occluder corners so vertices sitting behind or extremely close to the
+ * camera near plane never blow up perspective division and blank out the entire TV overlay.
+ */
+export function filterSafeTvOccluderPoints(
+  samples: ProjectedCornerSample[],
+  tvWidth: number,
+  tvHeight: number,
+  minFrontDepth: number = 0.25,
+  extentMarginFactor: number = 2.0,
+): Point2D[] {
+  const minX = -tvWidth * extentMarginFactor;
+  const maxX = tvWidth * (1 + extentMarginFactor);
+  const minY = -tvHeight * extentMarginFactor;
+  const maxY = tvHeight * (1 + extentMarginFactor);
+  const safe: Point2D[] = [];
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    if (!Number.isFinite(s.camZ) || s.camZ > -minFrontDepth) continue;
+    const { x, y } = s.uv;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    if (x < minX || x > maxX || y < minY || y > maxY) continue;
+    safe.push(s.uv);
+  }
+  return safe;
+}
+
+/**
+ * Returns true if the camera eye lies inside or nearly touching an axis-aligned box.
+ * Used to skip near-camera geometry (e.g. a seat headrest right behind the viewer's eyes).
+ */
+export function isCameraInsideOrGrazingBox(
+  cam: { x: number; y: number; z: number },
+  min: { x: number; y: number; z: number },
+  max: { x: number; y: number; z: number },
+  clearance: number = 0.14,
+): boolean {
+  const cx = Math.max(min.x, Math.min(cam.x, max.x));
+  const cy = Math.max(min.y, Math.min(cam.y, max.y));
+  const cz = Math.max(min.z, Math.min(cam.z, max.z));
+  const dx = cam.x - cx;
+  const dy = cam.y - cy;
+  const dz = cam.z - cz;
+  return dx * dx + dy * dy + dz * dz < clearance * clearance;
+}
+

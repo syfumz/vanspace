@@ -1,8 +1,9 @@
-import { Compass, Info, KeyRound, Lock, Play, Settings, UserRound } from 'lucide-react';
+import { Compass, Info, KeyRound, Lock, Moon, Play, Settings, UserRound } from 'lucide-react';
 
 interface MainMenuProps {
   nickname: string;
   onEnterVan: () => void;
+  onEnterSleepMode?: () => void;
   onCreatePrivate: () => void;
   onJoinCode: () => void;
   onExplorePublic: () => void;
@@ -14,6 +15,7 @@ interface MainMenuProps {
 export function MainMenu({
   nickname,
   onEnterVan,
+  onEnterSleepMode,
   onCreatePrivate,
   onJoinCode,
   onExplorePublic,
@@ -107,6 +109,17 @@ export function MainMenu({
 
         {/* Quiet secondary navigation strip */}
         <div className="pt-4 border-t border-[#f6f0e8]/15 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs font-medium text-[#e5d9cb] drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)]">
+          {onEnterSleepMode && (
+            <button
+              type="button"
+              data-testid="menu-sleep-mode-btn"
+              onClick={onEnterSleepMode}
+              className="flex items-center gap-1.5 hover:text-[#f6f0e8] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Moon className="w-3.5 h-3.5 text-[#e8a468]" />
+              Sleep Mode
+            </button>
+          )}
           <button
             type="button"
             onClick={onCustomize}

@@ -270,6 +270,26 @@ export function computeAtmospherePalette(
 }
 
 /**
+ * Linearly interpolates two atmospheric SkyPalettes for seamless, fog-free-masking
+ * sky, horizon, cloud, lighting, and fog transitions between biomes.
+ */
+export function lerpAtmospherePalette(a: SkyPalette, b: SkyPalette, t: number): SkyPalette {
+  const k = Math.max(0, Math.min(1, t));
+  return {
+    zenith: lerpHex(a.zenith, b.zenith, k),
+    horizon: lerpHex(a.horizon, b.horizon, k),
+    fog: lerpHex(a.fog, b.fog, k),
+    hemiSky: lerpHex(a.hemiSky, b.hemiSky, k),
+    hemiGround: lerpHex(a.hemiGround, b.hemiGround, k),
+    hemiInt: a.hemiInt + (b.hemiInt - a.hemiInt) * k,
+    keyColor: lerpHex(a.keyColor, b.keyColor, k),
+    keyInt: a.keyInt + (b.keyInt - a.keyInt) * k,
+    cloudTint: lerpHex(a.cloudTint, b.cloudTint, k),
+    baseFogDensity: a.baseFogDensity + (b.baseFogDensity - a.baseFogDensity) * k,
+  };
+}
+
+/**
  * Deterministic 2D hash & smooth value noise for organic procedural terrain and mountains.
  */
 export function hash2D(ix: number, iz: number, seed = 1): number {

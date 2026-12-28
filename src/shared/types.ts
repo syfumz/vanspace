@@ -183,7 +183,31 @@ export interface RadioStation {
   baseMidi: number;
 }
 
-export type InteractiveTarget = 'tv' | 'radio' | 'window' | 'lamp' | 'sofa' | 'table' | 'passengerSeat';
+export type InteractiveTarget =
+  | 'tv'
+  | 'radio'
+  | 'window'
+  | 'leftWindow'
+  | 'rightWindow'
+  | 'cabWindow'
+  | 'sideDoor'
+  | 'lamp'
+  | 'ac'
+  | 'fridge'
+  | 'consoleDoor'
+  | 'overheadCab0'
+  | 'overheadCab1'
+  | 'overheadCab2'
+  | 'sofaDrawer0'
+  | 'sofaDrawer1'
+  | 'sofaDrawer2'
+  | 'glovebox'
+  | 'cupHolder'
+  | 'controlPanel'
+  | 'sofa'
+  | 'table'
+  | 'passengerSeat'
+  | 'driverSeat';
 
 export interface SeatDefinition {
   index: number;
