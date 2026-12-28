@@ -1,8 +1,15 @@
-import { useEffect, useState } from 'react';
-import { Copy, Check, Lock, Users, X, ArrowRight, RefreshCw } from 'lucide-react';
-import type { PublicRoomSummary, RoomSettings, RoomState, TimeOfDay } from '../shared/types';
+import { useCallback, useEffect, useState } from 'react';
+import { Copy, Check, Lock, Users, X, ArrowRight, RefreshCw, LogIn } from 'lucide-react';
+import type { CharacterConfig, PublicRoomSummary, RoomSettings, RoomState, TimeOfDay } from '../shared/types';
 import { isValidRoomCode, normalizeRoomCode } from '../shared/validation';
-import { apiUrl } from '../utils/api';
+import { isFirebaseConfigured } from '../firebase';
+import { useFirebaseAuth } from '../contexts/FirebaseAuthContext';
+import {
+  checkFirestoreRoom,
+  createFirestoreRoom,
+  listPublicFirestoreRooms,
+} from '../services/firestoreMultiplayer';
+import type { ConnectRoomOptions } from '../hooks/useMultiplayer';
 
 interface BaseModalProps {
   title: string;
@@ -23,8 +30,8 @@ function ModalShell({ title, subtitle, onClose, children }: BaseModalProps) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-md rounded-xl bg-[#1b1613] border border-[#f6f0e8]/14 p-6 text-[#f6f0e8] animate-panel-in max-h-[90vh] overflow-y-auto van-scroll">
-        <div className="flex items-start justify-between gap-4 mb-5">
+      <div className="w-full max-w-md rounded-xl bg-[#1b1613] border border-[#f6f0e8]/14 p-5 text-[#f6f0e8] animate-panel-in max-h-[92vh] overflow-y-auto van-scroll">
+        <div className="flex items-start justify-between gap-4 mb-3.5">
           <div>
             <h2 className="font-display text-2xl font-semibold leading-tight">{title}</h2>
             {subtitle && <p className="text-xs text-[#b2a392] mt-1">{subtitle}</p>}
@@ -44,53 +51,87 @@ function ModalShell({ title, subtitle, onClose, children }: BaseModalProps) {
   );
 }
 
+function AuthGateCard({ note }: { note: string }) {
+  const { authBusy, authError, signInGoogle, signInAnonymous, clearAuthError } = useFirebaseAuth();
+
+  return (
+    <div className="p-3 rounded-lg bg-[#120f0d] border border-[#e8a468]/25 flex flex-col gap-2">
+      <p className="text-[11px] text-[#cbbdad] leading-snug">{note}</p>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+        <button
+          type="button"
+          disabled={authBusy || !isFirebaseConfigured}
+          onClick={() => {
+            clearAuthError();
+            void signInGoogle();
+          }}
+          className="min-h-[38px] w-full px-2.5 rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] disabled:opacity-60 text-[#14100e] text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+        >
+          <LogIn className="w-3.5 h-3.5 shrink-0" />
+          {authBusy ? 'Menghubungkan...' : 'Login Google'}
+        </button>
+        <button
+          type="button"
+          disabled={authBusy || !isFirebaseConfigured}
+          onClick={() => {
+            clearAuthError();
+            void signInAnonymous();
+          }}
+          className="min-h-[38px] w-full px-2.5 rounded-lg bg-[#231c18] hover:bg-[#312721] disabled:opacity-60 border border-[#f6f0e8]/12 text-[#e5d9cb] text-[11px] font-medium cursor-pointer transition-colors whitespace-nowrap"
+        >
+          Tamu (Anonymous)
+        </button>
+      </div>
+      {authError && <p className="text-[11px] text-[#f28b75] leading-snug">{authError}</p>}
+    </div>
+  );
+}
+
 export function CreateRoomModal({
-  hostId,
+  username,
+  character,
   onClose,
   onRoomCreated,
 }: {
-  hostId: string;
+  hostId?: string;
+  username: string;
+  character: CharacterConfig;
   onClose: () => void;
-  onRoomCreated: (roomCode: string, localOpts?: { name?: string; timeOfDay?: TimeOfDay; forceLocal?: boolean }) => void;
+  onRoomCreated: (roomCode: string, localOpts?: ConnectRoomOptions) => void;
 }) {
+  const { user, authReady } = useFirebaseAuth();
   const [name, setName] = useState('Late Night Van');
   const [description, setDescription] = useState('Rain, lo-fi radio, and good company.');
   const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>('night');
   const [roomType, setRoomType] = useState<'private' | 'public'>('private');
   const [submitting, setSubmitting] = useState(false);
-  const [backendMissing, setBackendMissing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) {
-      setError('Please enter a room name.');
+      setError('Masukkan nama room terlebih dahulu.');
+      return;
+    }
+    if (!user) {
+      setError('Silakan login Google atau Tamu terlebih dahulu untuk membuat room online Cloud Firestore.');
       return;
     }
     setSubmitting(true);
     setError(null);
-    setBackendMissing(false);
     try {
-      const res = await fetch(apiUrl('/api/rooms'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: name.trim(), description: description.trim(), type: roomType, hostId, timeOfDay }),
+      const { roomId } = await createFirestoreRoom({
+        roomName: name.trim(),
+        description: description.trim(),
+        visibility: roomType,
+        timeOfDay,
+        username,
+        character,
       });
-      const ct = res.headers.get('content-type') || '';
-      if (!ct.includes('application/json')) {
-        setBackendMissing(true);
-        setError('Server multiplayer belum aktif di deployment ini (static hosting). Kamu tetap bisa masuk sebagai sesi Solo lokal.');
-        return;
-      }
-      const data = (await res.json()) as { room?: RoomState; error?: string };
-      if (!res.ok || !data.room) {
-        setError(data.error || 'Could not create room.');
-        return;
-      }
-      onRoomCreated(data.room.code);
-    } catch {
-      setBackendMissing(true);
-      setError('Server multiplayer tidak dapat dijangkau. Kamu tetap bisa membuka van dalam mode Solo lokal.');
+      onRoomCreated(roomId, { skipJoin: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal membuat room di Cloud Firestore.';
+      setError(msg.includes('permission') ? 'Akses Firestore ditolak. Periksa status login kamu.' : msg);
     } finally {
       setSubmitting(false);
     }
@@ -98,40 +139,40 @@ export function CreateRoomModal({
 
   return (
     <ModalShell title="Create Room" subtitle="Up to 5 players · Real-time sync & WebRTC voice" onClose={onClose}>
-      <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+      <form onSubmit={handleSubmit} className="flex flex-col gap-3">
         <div>
-          <label htmlFor="room-name" className="block text-xs text-[#cbbdad] mb-1.5">Room name</label>
+          <label htmlFor="room-name" className="block text-xs text-[#cbbdad] mb-1">Room name</label>
           <input
             id="room-name"
             type="text"
             value={name}
             maxLength={40}
             onChange={(e) => setName(e.target.value)}
-            className="w-full min-h-[42px] px-3 rounded-lg bg-[#120f0d] border border-[#f6f0e8]/14 text-sm text-[#f6f0e8] focus:border-[#e8a468] focus:outline-none"
+            className="w-full min-h-[38px] px-3 rounded-lg bg-[#120f0d] border border-[#f6f0e8]/14 text-sm text-[#f6f0e8] focus:border-[#e8a468] focus:outline-none"
           />
         </div>
 
         <div>
-          <label htmlFor="room-desc" className="block text-xs text-[#cbbdad] mb-1.5">Short description</label>
+          <label htmlFor="room-desc" className="block text-xs text-[#cbbdad] mb-1">Short description</label>
           <input
             id="room-desc"
             type="text"
             value={description}
             maxLength={120}
             onChange={(e) => setDescription(e.target.value)}
-            className="w-full min-h-[42px] px-3 rounded-lg bg-[#120f0d] border border-[#f6f0e8]/14 text-sm text-[#f6f0e8] focus:border-[#e8a468] focus:outline-none"
+            className="w-full min-h-[38px] px-3 rounded-lg bg-[#120f0d] border border-[#f6f0e8]/14 text-sm text-[#f6f0e8] focus:border-[#e8a468] focus:outline-none"
           />
         </div>
 
         <div>
-          <span className="block text-xs text-[#cbbdad] mb-1.5">Visibility</span>
+          <span className="block text-xs text-[#cbbdad] mb-1">Visibility</span>
           <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-[#120f0d]">
             {(['private', 'public'] as const).map((t) => (
               <button
                 key={t}
                 type="button"
                 onClick={() => setRoomType(t)}
-                className={`min-h-[38px] rounded-md text-xs font-medium capitalize transition-colors cursor-pointer ${
+                className={`min-h-[34px] rounded-md text-xs font-medium capitalize transition-colors cursor-pointer ${
                   roomType === t ? 'bg-[#d98a4e] text-[#14100e]' : 'text-[#b2a392] hover:text-[#f6f0e8]'
                 }`}
               >
@@ -142,14 +183,14 @@ export function CreateRoomModal({
         </div>
 
         <div>
-          <span className="block text-xs text-[#cbbdad] mb-1.5">Starting time of day</span>
+          <span className="block text-xs text-[#cbbdad] mb-1">Starting time of day</span>
           <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-[#120f0d]">
             {(['day', 'evening', 'night'] as const).map((tod) => (
               <button
                 key={tod}
                 type="button"
                 onClick={() => setTimeOfDay(tod)}
-                className={`min-h-[38px] rounded-md text-xs font-medium capitalize transition-colors cursor-pointer ${
+                className={`min-h-[34px] rounded-md text-xs font-medium capitalize transition-colors cursor-pointer ${
                   timeOfDay === tod ? 'bg-[#312721] text-[#f6f0e8]' : 'text-[#9c8c7c] hover:text-[#f6f0e8]'
                 }`}
               >
@@ -159,24 +200,26 @@ export function CreateRoomModal({
           </div>
         </div>
 
+        {authReady && !user && (
+          <AuthGateCard note="Login untuk membuat room multiplayer Cloud Firestore. Atau masuk Solo offline:" />
+        )}
+
         {error && <p className="text-xs text-[#f28b75]">{error}</p>}
 
         <button
           type="submit"
-          disabled={submitting}
-          className="mt-1 min-h-[44px] w-full rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] disabled:opacity-60 text-[#14100e] text-sm font-semibold cursor-pointer transition-colors"
+          disabled={submitting || !user}
+          className="mt-0.5 min-h-[40px] w-full rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] disabled:opacity-50 text-[#14100e] text-sm font-semibold cursor-pointer transition-colors"
         >
           {submitting ? 'Creating room...' : 'Create & Enter Van'}
         </button>
-        {backendMissing && (
-          <button
-            type="button"
-            onClick={() => onRoomCreated('SOLO01', { name: name.trim() || 'Solo Van', timeOfDay, forceLocal: true })}
-            className="min-h-[42px] w-full rounded-lg bg-[#231c18] hover:bg-[#312721] border border-[#f6f0e8]/14 text-[#f6f0e8] text-xs font-semibold cursor-pointer transition-colors"
-          >
-            Enter Solo Local Van (Offline)
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={() => onRoomCreated('SOLO01', { name: name.trim() || 'Solo Van', timeOfDay, forceLocal: true })}
+          className="min-h-[38px] w-full rounded-lg bg-[#231c18] hover:bg-[#312721] border border-[#f6f0e8]/14 text-[#e5d9cb] text-xs font-medium cursor-pointer transition-colors"
+        >
+          Enter Solo Local Van (Offline)
+        </button>
       </form>
     </ModalShell>
   );
@@ -187,8 +230,9 @@ export function JoinRoomModal({
   onJoin,
 }: {
   onClose: () => void;
-  onJoin: (roomCode: string) => void;
+  onJoin: (roomCode: string, localOpts?: ConnectRoomOptions) => void;
 }) {
+  const { user, authReady } = useFirebaseAuth();
   const [code, setCode] = useState('');
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -197,34 +241,36 @@ export function JoinRoomModal({
     e.preventDefault();
     const normalized = normalizeRoomCode(code);
     if (!isValidRoomCode(normalized)) {
-      setError('Enter a valid 4–8 character room code (letters and numbers).');
+      setError('Masukkan kode room yang valid (4–8 huruf/angka).');
+      return;
+    }
+    if (!user) {
+      setError('Silakan login terlebih dahulu untuk bergabung ke room multiplayer Cloud Firestore.');
       return;
     }
     setChecking(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl(`/api/rooms/${encodeURIComponent(normalized)}`));
-      const ct = res.headers.get('content-type') || '';
-      if (!ct.includes('application/json')) {
-        setError('Fitur Join multiplayer belum tersedia di deployment static (Vercel) karena tidak ada server WebSocket.');
+      const info = await checkFirestoreRoom(normalized);
+      if (!info.exists) {
+        if (info.status === 'empty_pending_cleanup' || info.status === 'deleting') {
+          setError('Room ini sudah tidak aktif atau sedang dibersihkan.');
+        } else {
+          setError('Kode room tidak ditemukan.');
+        }
         return;
       }
-      const data = (await res.json()) as { error?: string; isFull?: boolean; room?: RoomState };
-      if (!res.ok) {
-        setError(data.error || 'Room code not found.');
+      if (info.isFull) {
+        setError('Room ini sudah penuh (5/5 pemain).');
         return;
       }
-      if (data.isFull) {
-        setError('This room is already full (5/5 players).');
-        return;
-      }
-      if (data.room?.settings.isLocked) {
-        setError('This room is currently locked by its host.');
+      if (info.isLocked) {
+        setError('Room ini sedang dikunci oleh host.');
         return;
       }
       onJoin(normalized);
     } catch {
-      setError('Server multiplayer tidak dapat dijangkau. Periksa koneksi atau gunakan Enter Van (Solo).');
+      setError('Gagal memeriksa room Cloud Firestore. Periksa koneksi atau gunakan Solo lokal.');
     } finally {
       setChecking(false);
     }
@@ -233,6 +279,9 @@ export function JoinRoomModal({
   return (
     <ModalShell title="Join With Code" subtitle="Enter an invitation code from a friend" onClose={onClose}>
       <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+        {authReady && !user && (
+          <AuthGateCard note="Login untuk bergabung ke room teman melalui Cloud Firestore." />
+        )}
         <div>
           <label htmlFor="join-code" className="block text-xs text-[#cbbdad] mb-1.5">Room code</label>
           <input
@@ -249,10 +298,17 @@ export function JoinRoomModal({
         {error && <p className="text-xs text-[#f28b75]">{error}</p>}
         <button
           type="submit"
-          disabled={checking}
-          className="min-h-[44px] w-full rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] disabled:opacity-60 text-[#14100e] text-sm font-semibold cursor-pointer transition-colors"
+          disabled={checking || !user}
+          className="min-h-[44px] w-full rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] disabled:opacity-50 text-[#14100e] text-sm font-semibold cursor-pointer transition-colors"
         >
           {checking ? 'Checking room...' : 'Enter Room'}
+        </button>
+        <button
+          type="button"
+          onClick={() => onJoin('SOLO01', { forceLocal: true })}
+          className="min-h-[40px] w-full rounded-lg bg-[#231c18] hover:bg-[#312721] border border-[#f6f0e8]/14 text-[#e5d9cb] text-xs font-medium cursor-pointer transition-colors"
+        >
+          Enter Solo Local Van (Offline)
         </button>
       </form>
     </ModalShell>
@@ -264,62 +320,85 @@ export function PublicRoomsModal({
   onJoin,
 }: {
   onClose: () => void;
-  onJoin: (roomCode: string) => void;
+  onJoin: (roomCode: string, localOpts?: ConnectRoomOptions) => void;
 }) {
+  const { user, authReady } = useFirebaseAuth();
   const [rooms, setRooms] = useState<PublicRoomSummary[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const load = async () => {
+  const load = useCallback(async () => {
+    if (!user) {
+      setRooms([]);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl('/api/rooms/public'));
-      const ct = res.headers.get('content-type') || '';
-      if (!res.ok || !ct.includes('application/json')) throw new Error('no-backend');
-      const data = (await res.json()) as { rooms: PublicRoomSummary[] };
-      setRooms(data.rooms);
+      const list = await listPublicFirestoreRooms();
+      setRooms(list);
     } catch {
-      setError('Daftar room publik memerlukan server multiplayer aktif. Di deployment static, kamu tetap bisa masuk mode Solo.');
+      setError('Gagal memuat daftar room publik dari Cloud Firestore.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [user]);
 
   useEffect(() => {
     void load();
-  }, []);
+  }, [load]);
 
   return (
     <ModalShell title="Public Rooms" subtitle="Open vans ready to join right now" onClose={onClose}>
       <div className="flex flex-col gap-3">
-        <div className="flex justify-end">
-          <button
-            type="button"
-            onClick={() => void load()}
-            className="text-xs text-[#cbbdad] hover:text-[#f6f0e8] flex items-center gap-1.5 cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
-          </button>
-        </div>
-
-        {loading && <p className="text-sm text-[#b2a392] py-6 text-center">Loading open vans...</p>}
-        {error && (
-          <div className="flex flex-col items-center gap-3 py-4 text-center">
-            <p className="text-xs text-[#f28b75]">{error}</p>
+        {authReady && !user && (
+          <div className="flex flex-col gap-3">
+            <AuthGateCard note="Login untuk melihat daftar room publik aktif dari Cloud Firestore." />
             <button
               type="button"
-              onClick={() => onJoin('RAINY1')}
-              className="min-h-[40px] px-4 rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] text-[#14100e] text-xs font-semibold cursor-pointer"
+              onClick={() => onJoin('RAINY1', { forceLocal: true })}
+              className="min-h-[40px] w-full px-4 rounded-lg bg-[#231c18] hover:bg-[#312721] border border-[#f6f0e8]/14 text-[#e5d9cb] text-xs font-medium cursor-pointer"
             >
-              Enter Rainy Overlook (Solo)
+              Enter Rainy Overlook (Solo Offline)
             </button>
           </div>
         )}
 
-        {!loading && !error && rooms.length === 0 && (
-          <p className="text-sm text-[#b2a392] py-6 text-center">No public rooms found yet.</p>
+        {user && (
+          <>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => void load()}
+                className="text-xs text-[#cbbdad] hover:text-[#f6f0e8] flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Refresh
+              </button>
+            </div>
+
+            {loading && <p className="text-sm text-[#b2a392] py-6 text-center">Loading open vans...</p>}
+            {error && (
+              <div className="flex flex-col items-center gap-3 py-4 text-center">
+                <p className="text-xs text-[#f28b75]">{error}</p>
+                <button
+                  type="button"
+                  onClick={() => onJoin('RAINY1', { forceLocal: true })}
+                  className="min-h-[40px] px-4 rounded-lg bg-[#d98a4e] hover:bg-[#e89a5e] text-[#14100e] text-xs font-semibold cursor-pointer"
+                >
+                  Enter Rainy Overlook (Solo)
+                </button>
+              </div>
+            )}
+
+            {!loading && !error && rooms.length === 0 && (
+              <div className="flex flex-col items-center gap-2 py-6 text-center">
+                <p className="text-sm text-[#b2a392]">Belum ada room publik yang aktif.</p>
+                <p className="text-[11px] text-[#9c8c7c]">Buat room publik baru atau masuk mode Solo.</p>
+              </div>
+            )}
+          </>
         )}
 
         {!loading && rooms.map((r) => {
@@ -465,7 +544,7 @@ export function RoomSettingsModal({
 
         {isLocalMode && (
           <p className="text-xs text-[#cbbdad]">
-            Solo (Offline) mode: Pengaturan privasi diterapkan untuk sesi lokal ini. Multiplayer online membutuhkan backend WebSocket.
+            Solo (Offline) mode: Pengaturan privasi diterapkan untuk sesi lokal ini. Login Google untuk sinkronisasi online Cloud Firestore.
           </p>
         )}
 
@@ -485,9 +564,9 @@ export function AboutModal({ onClose }: { onClose: () => void }) {
           VANSPACE is a calm 3D multiplayer hangout simulator set inside a modern camper van parked above a rainy valley. No timers, no complex missions — just a warm place to gather with friends.
         </p>
         <div className="space-y-2 text-xs text-[#b2a392] border-t border-[#f6f0e8]/10 pt-3">
-          <p><strong className="text-[#f6f0e8]">Interactive Cabin:</strong> Click the TV, radio, window glass (drag to wipe condensation), pendant lamp, sofa, captain seats, or table decor.</p>
-          <p><strong className="text-[#f6f0e8]">Live Multiplayer & Voice:</strong> Up to 5 friends per room synced in real time via authoritative WebSockets, with WebRTC voice chat and screen sharing.</p>
-          <p><strong className="text-[#f6f0e8]">Backend & Storage:</strong> Runs live out of the box with persistent rooms, profiles, characters, and uploaded PDF/image presentations. An optional Supabase SQL schema is included at <code className="font-mono text-[#e8a468]">supabase/schema.sql</code>.</p>
+          <p><strong className="text-[#f6f0e8]">Interactive Cabin:</strong> Click the TV, radio, window glass (drag to wipe condensation), pendant lamp, doors, windows, fridge, cabinets, or table decor.</p>
+          <p><strong className="text-[#f6f0e8]">Cloud Firestore Multiplayer:</strong> Up to 5 friends per room synced in real time via Firebase Cloud Firestore & Firebase Auth, with WebRTC voice/screen signaling and scheduled Cloud Functions cleanup for inactive rooms.</p>
+          <p><strong className="text-[#f6f0e8]">Offline Solo Mode:</strong> You can always enter the van solo offline without signing in.</p>
         </div>
       </div>
     </ModalShell>

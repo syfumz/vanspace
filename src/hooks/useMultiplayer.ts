@@ -1,15 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { auth, isFirebaseConfigured } from '../firebase';
+import {
+  deleteFirestoreSignal,
+  joinFirestoreRoom,
+  leaveFirestoreRoom,
+  sendFirestoreChatMessage,
+  sendFirestoreSignal,
+  sendMemberHeartbeat,
+  subscribeToRoomBundle,
+  updateMemberFields,
+  updateRoomSettingsFirestore,
+  updateRoomTimeOfDayFirestore,
+  writeRoomGameState,
+  type FirestoreSignalDoc,
+} from '../services/firestoreMultiplayer';
+import {
+  DEFAULT_PRESENCE_CONFIG,
+  shouldSendHeartbeat,
+} from '../shared/roomPresence';
 import type {
   CharacterConfig,
   ChatMessage,
-  ClientWsMessage,
   EmoteType,
   LampState,
   PlayerState,
   RadioState,
   RoomSettings,
   RoomState,
-  ServerWsMessage,
   SharedMediaItem,
   TableState,
   TimeOfDay,
@@ -27,9 +44,16 @@ import {
   sanitizeNickname,
   SEATS,
 } from '../shared/validation';
-import { apiUrl, buildWsUrl } from '../utils/api';
 
 export type ConnectionStatus = 'idle' | 'connecting' | 'connected' | 'local' | 'reconnecting' | 'error';
+
+export interface ConnectRoomOptions {
+  name?: string;
+  timeOfDay?: TimeOfDay;
+  forceLocal?: boolean;
+  /** True right after createFirestoreRoom already created the room + host member doc atomically. */
+  skipJoin?: boolean;
+}
 
 const ICE_CONFIG: RTCConfiguration = {
   iceServers: [
@@ -41,7 +65,7 @@ const ICE_CONFIG: RTCConfiguration = {
 const LOCAL_ROOM_PRESETS: Record<string, { name: string; description: string; timeOfDay: TimeOfDay }> = {
   RAINY1: {
     name: 'Rainy Overlook',
-    description: 'Local solo session — multiplayer backend not detected on this host.',
+    description: 'Local solo session — login Google untuk multiplayer Cloud Firestore.',
     timeOfDay: 'night',
   },
   COAST2: {
@@ -137,7 +161,7 @@ function buildLocalRoom(
     roomCode: room.code,
     senderId: 'system',
     senderName: 'VANSPACE',
-    text: 'Running in Solo (Offline) mode because no live multiplayer WebSocket server is reachable on this deployment. You can still control YouTube TV, radio, lighting, window rain, character, and local chat.',
+    text: 'Berjalan dalam mode Solo (Offline). Login Google dari menu utama untuk membuat atau bergabung ke room multiplayer Cloud Firestore.',
     kind: 'system',
     timestamp: now,
   };
@@ -145,21 +169,14 @@ function buildLocalRoom(
   return { room, welcomeMsg };
 }
 
-async function probeBackendAvailable(): Promise<boolean> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 4500);
-  try {
-    const res = await fetch(apiUrl('/api/health'), { cache: 'no-store', signal: controller.signal });
-    if (!res.ok) return false;
-    const ct = res.headers.get('content-type') || '';
-    if (!ct.includes('application/json')) return false;
-    const data = (await res.json()) as { ok?: boolean; service?: string };
-    return Boolean(data && data.ok && data.service === 'vanspace');
-  } catch {
-    return false;
-  } finally {
-    window.clearTimeout(timer);
+function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
+  const clean: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(obj)) {
+    if (val !== undefined) {
+      clean[key] = val;
+    }
   }
+  return clean;
 }
 
 export interface UseMultiplayerOptions {
@@ -168,6 +185,7 @@ export interface UseMultiplayerOptions {
   character: CharacterConfig;
   voiceVolume: number;
   onError?: (message: string) => void;
+  onRoomRemoved?: (reason: string) => void;
 }
 
 export function useMultiplayer(opts: UseMultiplayerOptions) {
@@ -187,19 +205,40 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
   const [peerVolumes, setPeerVolumes] = useState<Record<string, number>>({});
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const targetRoomRef = useRef<string | null>(null);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const reconnectAttemptRef = useRef(0);
-  const intentionallyClosedRef = useRef(false);
-  const everConnectedRef = useRef(false);
+  const roomRef = useRef<RoomState | null>(null);
+  roomRef.current = room;
+  const activeFirestoreRoomRef = useRef<string | null>(null);
+  const unsubBundleRef = useRef<(() => void) | null>(null);
+  const heartbeatTimerRef = useRef<number | null>(null);
+  const lastHeartbeatSentRef = useRef<number>(0);
   const connectAttemptIdRef = useRef(0);
   const isLocalModeRef = useRef(false);
   isLocalModeRef.current = isLocalMode;
+  const prevPlayerIdsRef = useRef<Set<string>>(new Set());
+  const prevMessageIdsRef = useRef<Set<string>>(new Set());
+  const initialMessagesLoadedRef = useRef(false);
+
+  // Throttled write timers so continuous interactions never spam Firestore
+  const poseTimerRef = useRef<number | null>(null);
+  const pendingPoseRef = useRef<{
+    x: number;
+    y: number;
+    z: number;
+    rotationY: number;
+    seatIndex: number;
+    action: EmoteType;
+  } | null>(null);
+  const lastPoseWriteRef = useRef(0);
+
+  const windowTimerRef = useRef<number | null>(null);
+  const pendingWindowRef = useRef<WindowState | null>(null);
+  const lastWindowWriteRef = useRef(0);
 
   const optsRef = useRef(opts);
   optsRef.current = opts;
   const chatOpenRef = useRef(false);
+  const peerVolumesRef = useRef(peerVolumes);
+  peerVolumesRef.current = peerVolumes;
 
   // WebRTC refs
   const localAudioStreamRef = useRef<MediaStream | null>(null);
@@ -208,18 +247,29 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
   const screenPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
 
-  const sendWs = useCallback((msg: ClientWsMessage): boolean => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(msg));
-      return true;
-    }
-    return false;
-  }, []);
-
   const setChatOpen = useCallback((open: boolean) => {
     chatOpenRef.current = open;
     if (open) setUnreadCount(0);
+  }, []);
+
+  const clearThrottleTimers = useCallback(() => {
+    if (poseTimerRef.current !== null) {
+      window.clearTimeout(poseTimerRef.current);
+      poseTimerRef.current = null;
+    }
+    pendingPoseRef.current = null;
+    if (windowTimerRef.current !== null) {
+      window.clearTimeout(windowTimerRef.current);
+      windowTimerRef.current = null;
+    }
+    pendingWindowRef.current = null;
+  }, []);
+
+  const stopHeartbeat = useCallback(() => {
+    if (heartbeatTimerRef.current !== null) {
+      window.clearInterval(heartbeatTimerRef.current);
+      heartbeatTimerRef.current = null;
+    }
   }, []);
 
   const cleanupPeerMaps = useCallback(() => {
@@ -234,7 +284,160 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
     audioElsRef.current.clear();
   }, []);
 
+  const teardownFirestoreSession = useCallback(() => {
+    stopHeartbeat();
+    clearThrottleTimers();
+    if (unsubBundleRef.current) {
+      unsubBundleRef.current();
+      unsubBundleRef.current = null;
+    }
+    activeFirestoreRoomRef.current = null;
+    prevPlayerIdsRef.current.clear();
+    prevMessageIdsRef.current.clear();
+    initialMessagesLoadedRef.current = false;
+  }, [clearThrottleTimers, stopHeartbeat]);
+
+  const sendSignalSafe = useCallback(
+    (peerId: string, channel: 'voice' | 'screen', kind: 'offer' | 'answer' | 'candidate', payload: Record<string, unknown>) => {
+      const roomCode = activeFirestoreRoomRef.current;
+      if (!roomCode || !auth.currentUser) return;
+      void sendFirestoreSignal(roomCode, peerId, channel, kind, payload).catch(() => {
+        // Ignore transient signaling errors
+      });
+    },
+    [],
+  );
+
+  const ensureVoicePeer = useCallback(
+    (peerId: string, initiate: boolean) => {
+      let pc = voicePeersRef.current.get(peerId);
+      if (!pc) {
+        pc = new RTCPeerConnection(ICE_CONFIG);
+        voicePeersRef.current.set(peerId, pc);
+
+        if (localAudioStreamRef.current) {
+          for (const track of localAudioStreamRef.current.getTracks()) {
+            pc.addTrack(track, localAudioStreamRef.current);
+          }
+        }
+
+        pc.onicecandidate = (e) => {
+          if (e.candidate) {
+            sendSignalSafe(peerId, 'voice', 'candidate', { candidate: e.candidate.toJSON() });
+          }
+        };
+
+        pc.ontrack = (e) => {
+          let el = audioElsRef.current.get(peerId);
+          if (!el) {
+            el = document.createElement('audio');
+            el.autoplay = true;
+            el.dataset.peerId = peerId;
+            document.body.appendChild(el);
+            audioElsRef.current.set(peerId, el);
+          }
+          el.srcObject = e.streams[0];
+          const perPeer = peerVolumesRef.current[peerId] ?? 1;
+          el.volume = Math.max(0, Math.min(1, perPeer * optsRef.current.voiceVolume));
+        };
+      }
+
+      if (initiate) {
+        pc.createOffer()
+          .then((offer) => pc!.setLocalDescription(offer).then(() => offer))
+          .then((offer) => {
+            sendSignalSafe(peerId, 'voice', 'offer', {
+              sdp: { type: offer.type, sdp: offer.sdp ?? '' },
+            });
+          })
+          .catch(() => {
+            /* ignore negotiation race */
+          });
+      }
+      return pc;
+    },
+    [sendSignalSafe],
+  );
+
+  const ensureScreenPeer = useCallback(
+    (peerId: string, initiate: boolean) => {
+      let pc = screenPeersRef.current.get(peerId);
+      if (!pc) {
+        pc = new RTCPeerConnection(ICE_CONFIG);
+        screenPeersRef.current.set(peerId, pc);
+
+        if (localScreenStreamRef.current) {
+          for (const track of localScreenStreamRef.current.getTracks()) {
+            pc.addTrack(track, localScreenStreamRef.current);
+          }
+        }
+
+        pc.onicecandidate = (e) => {
+          if (e.candidate) {
+            sendSignalSafe(peerId, 'screen', 'candidate', { candidate: e.candidate.toJSON() });
+          }
+        };
+
+        pc.ontrack = (e) => {
+          if (e.streams[0]) {
+            setRemoteScreenStream(e.streams[0]);
+          }
+        };
+      }
+
+      if (initiate) {
+        pc.createOffer()
+          .then((offer) => pc!.setLocalDescription(offer).then(() => offer))
+          .then((offer) => {
+            sendSignalSafe(peerId, 'screen', 'offer', {
+              sdp: { type: offer.type, sdp: offer.sdp ?? '' },
+            });
+          })
+          .catch(() => {
+            /* ignore negotiation race */
+          });
+      }
+      return pc;
+    },
+    [sendSignalSafe],
+  );
+
+  const handleIncomingSignal = useCallback(
+    async (signal: FirestoreSignalDoc) => {
+      const roomCode = activeFirestoreRoomRef.current;
+      const pc =
+        signal.channel === 'voice'
+          ? ensureVoicePeer(signal.fromUid, false)
+          : ensureScreenPeer(signal.fromUid, false);
+      try {
+        const sdp = signal.payload.sdp as RTCSessionDescriptionInit | undefined;
+        const candidate = signal.payload.candidate as RTCIceCandidateInit | undefined;
+        if (sdp) {
+          await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+          if (sdp.type === 'offer') {
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            sendSignalSafe(signal.fromUid, signal.channel, 'answer', {
+              sdp: { type: answer.type, sdp: answer.sdp ?? '' },
+            });
+          }
+        } else if (candidate) {
+          await pc.addIceCandidate(new RTCIceCandidate(candidate));
+        }
+      } catch {
+        // Ignore stale ICE / SDP negotiation races
+      } finally {
+        if (roomCode) {
+          void deleteFirestoreSignal(roomCode, signal.id);
+        }
+      }
+    },
+    [ensureScreenPeer, ensureVoicePeer, sendSignalSafe],
+  );
+
   const activateLocalRoom = useCallback((roomCode: string, overrides?: { name?: string; timeOfDay?: TimeOfDay }) => {
+    teardownFirestoreSession();
+    cleanupPeerMaps();
     const built = buildLocalRoom(roomCode, {
       userId: optsRef.current.userId,
       nickname: optsRef.current.nickname,
@@ -249,313 +452,208 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
     setMessages([built.welcomeMsg]);
     setMedia([]);
     setLastError(null);
+  }, [cleanupPeerMaps, teardownFirestoreSession]);
+
+  const startHeartbeat = useCallback((roomCode: string) => {
+    stopHeartbeat();
+    lastHeartbeatSentRef.current = Date.now();
+    heartbeatTimerRef.current = window.setInterval(() => {
+      if (activeFirestoreRoomRef.current !== roomCode || !auth.currentUser) return;
+      const now = Date.now();
+      const online = typeof navigator === 'undefined' ? true : navigator.onLine;
+      if (!shouldSendHeartbeat(true, online, lastHeartbeatSentRef.current, now, false, DEFAULT_PRESENCE_CONFIG)) {
+        return;
+      }
+      lastHeartbeatSentRef.current = now;
+      const presence = typeof document !== 'undefined' && document.visibilityState === 'hidden' ? 'away' : 'active';
+      void sendMemberHeartbeat(roomCode, presence);
+    }, DEFAULT_PRESENCE_CONFIG.heartbeatIntervalMs);
+  }, [stopHeartbeat]);
+
+  const flushPendingPose = useCallback(() => {
+    poseTimerRef.current = null;
+    const roomCode = activeFirestoreRoomRef.current;
+    const pose = pendingPoseRef.current;
+    if (!roomCode || !pose || !auth.currentUser) return;
+    pendingPoseRef.current = null;
+    lastPoseWriteRef.current = Date.now();
+    void updateMemberFields(roomCode, pose).catch(() => {
+      // Ignore transient pose write errors
+    });
   }, []);
 
-  const ensureVoicePeer = useCallback((peerId: string, initiate: boolean) => {
-    let pc = voicePeersRef.current.get(peerId);
-    if (!pc) {
-      pc = new RTCPeerConnection(ICE_CONFIG);
-      voicePeersRef.current.set(peerId, pc);
-
-      if (localAudioStreamRef.current) {
-        for (const track of localAudioStreamRef.current.getTracks()) {
-          pc.addTrack(track, localAudioStreamRef.current);
-        }
-      }
-
-      pc.onicecandidate = (e) => {
-        if (e.candidate) {
-          sendWs({ type: 'webrtc:signal', targetId: peerId, channel: 'voice', payload: { candidate: e.candidate } });
-        }
-      };
-
-      pc.ontrack = (e) => {
-        let el = audioElsRef.current.get(peerId);
-        if (!el) {
-          el = document.createElement('audio');
-          el.autoplay = true;
-          el.dataset.peerId = peerId;
-          document.body.appendChild(el);
-          audioElsRef.current.set(peerId, el);
-        }
-        el.srcObject = e.streams[0];
-        const perPeer = peerVolumes[peerId] ?? 1;
-        el.volume = Math.max(0, Math.min(1, perPeer * optsRef.current.voiceVolume));
-      };
-    }
-
-    if (initiate) {
-      pc.createOffer()
-        .then((offer) => pc!.setLocalDescription(offer).then(() => offer))
-        .then((offer) => {
-          sendWs({ type: 'webrtc:signal', targetId: peerId, channel: 'voice', payload: { sdp: offer } });
-        })
-        .catch(() => { /* ignore negotiation race */ });
-    }
-    return pc;
-  }, [peerVolumes, sendWs]);
-
-  const ensureScreenPeer = useCallback((peerId: string, initiate: boolean) => {
-    let pc = screenPeersRef.current.get(peerId);
-    if (!pc) {
-      pc = new RTCPeerConnection(ICE_CONFIG);
-      screenPeersRef.current.set(peerId, pc);
-
-      if (localScreenStreamRef.current) {
-        for (const track of localScreenStreamRef.current.getTracks()) {
-          pc.addTrack(track, localScreenStreamRef.current);
-        }
-      }
-
-      pc.onicecandidate = (e) => {
-        if (e.candidate) {
-          sendWs({ type: 'webrtc:signal', targetId: peerId, channel: 'screen', payload: { candidate: e.candidate } });
-        }
-      };
-
-      pc.ontrack = (e) => {
-        if (e.streams[0]) {
-          setRemoteScreenStream(e.streams[0]);
-        }
-      };
-    }
-
-    if (initiate) {
-      pc.createOffer()
-        .then((offer) => pc!.setLocalDescription(offer).then(() => offer))
-        .then((offer) => {
-          sendWs({ type: 'webrtc:signal', targetId: peerId, channel: 'screen', payload: { sdp: offer } });
-        })
-        .catch(() => { /* ignore */ });
-    }
-    return pc;
-  }, [sendWs]);
-
-  const handleSignal = useCallback(async (fromId: string, channel: 'voice' | 'screen', payload: unknown) => {
-    const data = payload as { sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit };
-    const pc = channel === 'voice' ? ensureVoicePeer(fromId, false) : ensureScreenPeer(fromId, false);
-    try {
-      if (data.sdp) {
-        await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
-        if (data.sdp.type === 'offer') {
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          sendWs({ type: 'webrtc:signal', targetId: fromId, channel, payload: { sdp: answer } });
-        }
-      } else if (data.candidate) {
-        await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
-      }
-    } catch {
-      // ignore stale ICE candidate errors
-    }
-  }, [ensureScreenPeer, ensureVoicePeer, sendWs]);
-
-  const connectToRoom = useCallback((roomCode: string, localOverrides?: { name?: string; timeOfDay?: TimeOfDay; forceLocal?: boolean }) => {
-    const attemptId = ++connectAttemptIdRef.current;
-    intentionallyClosedRef.current = false;
-    everConnectedRef.current = false;
-    targetRoomRef.current = roomCode;
-    setLastError(null);
-
-    if (reconnectTimerRef.current) {
-      clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
-
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
-    }
-
-    if (localOverrides?.forceLocal) {
-      activateLocalRoom(roomCode, localOverrides);
-      return;
-    }
-
-    // Optimistically mount a responsive local room while probing/connecting so buttons never feel dead
-    setIsLocalMode(false);
-    setStatus('connecting');
-
-    void probeBackendAvailable().then((hasBackend) => {
-      if (connectAttemptIdRef.current !== attemptId || intentionallyClosedRef.current) return;
-
-      if (!hasBackend) {
-        // Static deployment (e.g. Vercel without WebSocket backend): fall back cleanly without WS error spam
-        activateLocalRoom(roomCode, localOverrides);
-        return;
-      }
-
-      let ws: WebSocket;
-      try {
-        ws = new WebSocket(buildWsUrl());
-      } catch {
-        activateLocalRoom(roomCode, localOverrides);
-        return;
-      }
-      wsRef.current = ws;
-
-      const openTimeout = window.setTimeout(() => {
-        if (connectAttemptIdRef.current !== attemptId || everConnectedRef.current || intentionallyClosedRef.current) return;
-        ws.close();
-        activateLocalRoom(roomCode, localOverrides);
-      }, 3500);
-
-      ws.onopen = () => {
-        window.clearTimeout(openTimeout);
-        if (connectAttemptIdRef.current !== attemptId) {
-          ws.close();
-          return;
-        }
-        everConnectedRef.current = true;
-        reconnectAttemptRef.current = 0;
-        setIsLocalMode(false);
-        setStatus('connected');
-        sendWs({
-          type: 'room:join',
-          roomCode,
-          userId: optsRef.current.userId,
-          nickname: optsRef.current.nickname,
-          character: optsRef.current.character,
-        });
-      };
-
-      ws.onmessage = (event) => {
-        let msg: ServerWsMessage;
-        try {
-          msg = JSON.parse(String(event.data)) as ServerWsMessage;
-        } catch {
-          return;
-        }
-
-        switch (msg.type) {
-          case 'room:joined':
-            setRoom(msg.room);
-            setYouId(msg.youId);
-            setMessages(msg.messages);
-            setMedia(msg.media);
-            setLastError(null);
-            break;
-          case 'room:error':
-            setLastError(msg.message);
-            optsRef.current.onError?.(msg.message);
-            if (msg.code === 'NOT_FOUND' || msg.code === 'ROOM_FULL' || msg.code === 'ROOM_LOCKED' || msg.code === 'INVALID_CODE') {
-              setStatus('error');
-            }
-            break;
-          case 'room:state':
-            setRoom(msg.room);
-            if (msg.room.tv.mode !== 'screen') {
-              setRemoteScreenStream(null);
-            }
-            break;
-          case 'player:joined':
-            setRoom((prev) => {
-              if (!prev) return prev;
-              if (prev.players.some((p) => p.id === msg.player.id)) {
-                return { ...prev, players: prev.players.map((p) => (p.id === msg.player.id ? msg.player : p)) };
-              }
-              return { ...prev, players: [...prev.players, msg.player] };
-            });
-            if (localAudioStreamRef.current) {
-              ensureVoicePeer(msg.player.id, true);
-            }
-            if (localScreenStreamRef.current) {
-              ensureScreenPeer(msg.player.id, true);
-            }
-            break;
-          case 'player:left':
-            setRoom((prev) => {
-              if (!prev) return prev;
-              const players = prev.players
-                .filter((p) => p.id !== msg.playerId)
-                .map((p) => (msg.newHostId && p.id === msg.newHostId ? { ...p, isHost: true } : p));
-              return { ...prev, hostId: msg.newHostId ?? prev.hostId, players };
-            });
-            voicePeersRef.current.get(msg.playerId)?.close();
-            voicePeersRef.current.delete(msg.playerId);
-            screenPeersRef.current.get(msg.playerId)?.close();
-            screenPeersRef.current.delete(msg.playerId);
-            break;
-          case 'player:updated':
-            setRoom((prev) => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                players: prev.players.map((p) => (p.id === msg.player.id ? msg.player : p)),
-              };
-            });
-            break;
-          case 'player:reaction':
-            setRoom((prev) => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                players: prev.players.map((p) =>
-                  p.id === msg.playerId ? { ...p, lastReaction: { emoji: msg.emoji, timestamp: msg.timestamp } } : p,
-                ),
-              };
-            });
-            break;
-          case 'chat:message':
-            setMessages((prev) => (prev.some((m) => m.id === msg.message.id) ? prev : [...prev, msg.message]));
-            if (!chatOpenRef.current && msg.message.senderId !== optsRef.current.userId && msg.message.kind === 'chat') {
-              setUnreadCount((c) => c + 1);
-            }
-            break;
-          case 'media:added':
-            setMedia((prev) => (prev.some((m) => m.id === msg.item.id) ? prev : [msg.item, ...prev]));
-            break;
-          case 'media:removed':
-            setMedia((prev) => prev.filter((m) => m.id !== msg.mediaId));
-            break;
-          case 'webrtc:signal':
-            void handleSignal(msg.fromId, msg.channel, msg.payload);
-            break;
-        }
-      };
-
-      ws.onclose = () => {
-        window.clearTimeout(openTimeout);
-        if (connectAttemptIdRef.current !== attemptId) return;
-        if (intentionallyClosedRef.current) {
-          setStatus('idle');
-          return;
-        }
-        if (!everConnectedRef.current) {
-          activateLocalRoom(roomCode, localOverrides);
-          return;
-        }
-        if (targetRoomRef.current) {
-          setStatus('reconnecting');
-          const delayMs = Math.min(8000, Math.round(1500 * Math.pow(1.6, reconnectAttemptRef.current)));
-          reconnectAttemptRef.current += 1;
-          reconnectTimerRef.current = window.setTimeout(() => {
-            if (targetRoomRef.current && !intentionallyClosedRef.current) {
-              connectToRoom(targetRoomRef.current);
-            }
-          }, delayMs);
-        }
-      };
-
-      ws.onerror = () => {
-        if (!everConnectedRef.current) return;
-        setLastError('Connection interrupted. Attempting to reconnect...');
-      };
+  const flushPendingWindow = useCallback(() => {
+    windowTimerRef.current = null;
+    const roomCode = activeFirestoreRoomRef.current;
+    const winState = pendingWindowRef.current;
+    if (!roomCode || !winState || !auth.currentUser) return;
+    pendingWindowRef.current = null;
+    lastWindowWriteRef.current = Date.now();
+    void writeRoomGameState(roomCode, 'window', stripUndefined(winState as unknown as Record<string, unknown>)).catch(() => {
+      // Ignore transient window write errors
     });
-  }, [activateLocalRoom, ensureScreenPeer, ensureVoicePeer, handleSignal, sendWs]);
+  }, []);
+
+  const handleRoomRemovedInternal = useCallback((reason: string) => {
+    teardownFirestoreSession();
+    localAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
+    localAudioStreamRef.current = null;
+    localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
+    localScreenStreamRef.current = null;
+    setLocalScreenStream(null);
+    setRemoteScreenStream(null);
+    setMicEnabled(false);
+    setIsSharingScreen(false);
+    cleanupPeerMaps();
+    setRoom(null);
+    setMessages([]);
+    setMedia([]);
+    setLastError(reason);
+    setStatus('error');
+    optsRef.current.onError?.(reason);
+    optsRef.current.onRoomRemoved?.(reason);
+  }, [cleanupPeerMaps, teardownFirestoreSession]);
+
+  const connectToRoom = useCallback(
+    (roomCode: string, localOverrides?: ConnectRoomOptions) => {
+      const attemptId = ++connectAttemptIdRef.current;
+      const code = normalizeRoomCode(roomCode) || 'RAINY1';
+      setLastError(null);
+
+      // Clean up any previous room session first
+      const prevRoom = activeFirestoreRoomRef.current;
+      teardownFirestoreSession();
+      cleanupPeerMaps();
+      if (prevRoom && prevRoom !== code && auth.currentUser) {
+        void leaveFirestoreRoom(prevRoom);
+      }
+
+      if (localOverrides?.forceLocal || !isFirebaseConfigured || !auth.currentUser) {
+        activateLocalRoom(code, localOverrides);
+        return;
+      }
+
+      const myUid = auth.currentUser.uid;
+      setIsLocalMode(false);
+      setStatus('connecting');
+      setYouId(myUid);
+
+      const joinPromise = localOverrides?.skipJoin
+        ? Promise.resolve({ ok: true as const, roomId: code })
+        : joinFirestoreRoom({
+            roomCode: code,
+            username: optsRef.current.nickname,
+            character: optsRef.current.character,
+          });
+
+      void joinPromise
+        .then((res) => {
+          if (connectAttemptIdRef.current !== attemptId) return;
+          if (!res.ok) {
+            setLastError(res.message);
+            setStatus('error');
+            optsRef.current.onError?.(res.message);
+            optsRef.current.onRoomRemoved?.(res.message);
+            return;
+          }
+
+          activeFirestoreRoomRef.current = res.roomId;
+          setStatus('connected');
+          setYouId(myUid);
+          startHeartbeat(res.roomId);
+
+          unsubBundleRef.current = subscribeToRoomBundle(res.roomId, myUid, {
+            onUpdate: (nextRoom) => {
+              if (connectAttemptIdRef.current !== attemptId) return;
+              setRoom(nextRoom);
+              setStatus('connected');
+              setLastError(null);
+              if (nextRoom.tv.mode !== 'screen') {
+                setRemoteScreenStream(null);
+              }
+
+              // Track peer arrivals/departures for WebRTC voice & screen sharing
+              const nextIds = new Set(nextRoom.players.map((p) => p.id));
+              for (const p of nextRoom.players) {
+                if (p.id === myUid) continue;
+                if (!prevPlayerIdsRef.current.has(p.id)) {
+                  if (localAudioStreamRef.current) ensureVoicePeer(p.id, true);
+                  if (localScreenStreamRef.current) ensureScreenPeer(p.id, true);
+                }
+              }
+              for (const oldId of prevPlayerIdsRef.current) {
+                if (!nextIds.has(oldId)) {
+                  voicePeersRef.current.get(oldId)?.close();
+                  voicePeersRef.current.delete(oldId);
+                  screenPeersRef.current.get(oldId)?.close();
+                  screenPeersRef.current.delete(oldId);
+                  const audioEl = audioElsRef.current.get(oldId);
+                  if (audioEl) {
+                    audioEl.srcObject = null;
+                    audioEl.remove();
+                    audioElsRef.current.delete(oldId);
+                  }
+                }
+              }
+              prevPlayerIdsRef.current = nextIds;
+            },
+            onMessages: (nextMessages) => {
+              if (connectAttemptIdRef.current !== attemptId) return;
+              if (initialMessagesLoadedRef.current && !chatOpenRef.current) {
+                let added = 0;
+                for (const m of nextMessages) {
+                  if (!prevMessageIdsRef.current.has(m.id) && m.senderId !== myUid && m.kind === 'chat') {
+                    added += 1;
+                  }
+                }
+                if (added > 0) setUnreadCount((c) => c + added);
+              }
+              initialMessagesLoadedRef.current = true;
+              prevMessageIdsRef.current = new Set(nextMessages.map((m) => m.id));
+              setMessages(nextMessages);
+            },
+            onSignal: (signal) => {
+              if (connectAttemptIdRef.current !== attemptId) return;
+              void handleIncomingSignal(signal);
+            },
+            onRoomRemoved: (reason) => {
+              if (connectAttemptIdRef.current !== attemptId) return;
+              handleRoomRemovedInternal(reason);
+            },
+            onError: (msg) => {
+              if (connectAttemptIdRef.current !== attemptId) return;
+              setLastError(msg);
+              setStatus('reconnecting');
+            },
+          });
+        })
+        .catch((err) => {
+          if (connectAttemptIdRef.current !== attemptId) return;
+          const message =
+            err instanceof Error && err.message.includes('permission')
+              ? 'Akses Cloud Firestore ditolak. Pastikan kamu sudah login.'
+              : 'Gagal terhubung ke room Firestore. Memasuki mode Solo lokal.';
+          setLastError(message);
+          optsRef.current.onError?.(message);
+          activateLocalRoom(code, localOverrides);
+        });
+    },
+    [
+      activateLocalRoom,
+      cleanupPeerMaps,
+      ensureScreenPeer,
+      ensureVoicePeer,
+      handleIncomingSignal,
+      handleRoomRemovedInternal,
+      startHeartbeat,
+      teardownFirestoreSession,
+    ],
+  );
 
   const leaveRoom = useCallback(() => {
     connectAttemptIdRef.current += 1;
-    reconnectAttemptRef.current = 0;
-    intentionallyClosedRef.current = true;
-    targetRoomRef.current = null;
-    if (reconnectTimerRef.current) {
-      clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
-    sendWs({ type: 'room:leave' });
-    wsRef.current?.close();
-    wsRef.current = null;
+    const roomToLeave = activeFirestoreRoomRef.current;
+    teardownFirestoreSession();
     localAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
     localAudioStreamRef.current = null;
     localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -569,8 +667,55 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
     setRoom(null);
     setMessages([]);
     setMedia([]);
+    setUnreadCount(0);
     setStatus('idle');
-  }, [cleanupPeerMaps, sendWs]);
+    if (roomToLeave && auth.currentUser) {
+      void leaveFirestoreRoom(roomToLeave);
+    }
+  }, [cleanupPeerMaps, teardownFirestoreSession]);
+
+  // Refresh heartbeat on visibilitychange and browser online/offline transitions
+  useEffect(() => {
+    const onVisibility = () => {
+      const roomCode = activeFirestoreRoomRef.current;
+      if (!roomCode || !auth.currentUser) return;
+      if (document.visibilityState === 'visible') {
+        const now = Date.now();
+        if (shouldSendHeartbeat(true, navigator.onLine, lastHeartbeatSentRef.current, now, true, DEFAULT_PRESENCE_CONFIG)) {
+          lastHeartbeatSentRef.current = now;
+          void sendMemberHeartbeat(roomCode, 'active');
+        }
+      } else {
+        void sendMemberHeartbeat(roomCode, 'away');
+      }
+    };
+
+    const onOnline = () => {
+      const roomCode = activeFirestoreRoomRef.current;
+      if (!roomCode || !auth.currentUser) return;
+      setStatus('connected');
+      const now = Date.now();
+      if (shouldSendHeartbeat(true, true, lastHeartbeatSentRef.current, now, true, DEFAULT_PRESENCE_CONFIG)) {
+        lastHeartbeatSentRef.current = now;
+        void sendMemberHeartbeat(roomCode, 'active');
+      }
+    };
+
+    const onOffline = () => {
+      if (activeFirestoreRoomRef.current) {
+        setStatus('reconnecting');
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   // Apply global & per-peer voice volumes
   useEffect(() => {
@@ -580,29 +725,31 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
     }
   }, [opts.voiceVolume, peerVolumes]);
 
-  // Actions — online server-authoritative when connected, responsive local state when in Solo (Offline) mode
+  // Actions — sync to Cloud Firestore when in an online room, instant local state in Solo mode
   const toggleMic = useCallback(async () => {
+    const roomCode = activeFirestoreRoomRef.current;
     if (micEnabled) {
       localAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
       localAudioStreamRef.current = null;
       setMicEnabled(false);
-      if (!sendWs({ type: 'player:voice', isMuted: true, isSpeaking: false })) {
-        setRoom((prev) =>
-          prev
-            ? { ...prev, players: prev.players.map((p) => (p.id === youId ? { ...p, isMuted: true, isSpeaking: false } : p)) }
-            : prev,
-        );
+      setRoom((prev) =>
+        prev
+          ? { ...prev, players: prev.players.map((p) => (p.id === youId ? { ...p, isMuted: true, isSpeaking: false } : p)) }
+          : prev,
+      );
+      if (roomCode && auth.currentUser) {
+        void updateMemberFields(roomCode, { isMuted: true, isSpeaking: false }).catch(() => {});
       }
       return;
     }
 
-    if (isLocalModeRef.current) {
-      optsRef.current.onError?.('Voice chat requires a live multiplayer server. Currently running in Solo (Offline) mode.');
+    if (isLocalModeRef.current || !roomCode) {
+      optsRef.current.onError?.('Voice chat memerlukan room online Cloud Firestore. Login Google untuk mengaktifkan multiplayer.');
       return;
     }
 
     if (!navigator.mediaDevices?.getUserMedia) {
-      optsRef.current.onError?.('Microphone access is not available in this browser.');
+      optsRef.current.onError?.('Akses mikrofon tidak tersedia di browser ini.');
       return;
     }
 
@@ -610,44 +757,57 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       localAudioStreamRef.current = stream;
       setMicEnabled(true);
-      sendWs({ type: 'player:voice', isMuted: false, isSpeaking: false });
-      const currentPlayers = room?.players ?? [];
+      void updateMemberFields(roomCode, { isMuted: false, isSpeaking: false }).catch(() => {});
+      const currentPlayers = roomRef.current?.players ?? [];
       for (const p of currentPlayers) {
         if (p.id !== youId) {
           ensureVoicePeer(p.id, true);
         }
       }
     } catch {
-      optsRef.current.onError?.('Microphone permission was denied. Check browser site settings to use voice chat.');
+      optsRef.current.onError?.('Izin mikrofon ditolak. Periksa pengaturan izin browser untuk menggunakan voice chat.');
     }
-  }, [ensureVoicePeer, micEnabled, room?.players, sendWs, youId]);
+  }, [ensureVoicePeer, micEnabled, youId]);
 
   const stopScreenShare = useCallback(() => {
+    const roomCode = activeFirestoreRoomRef.current;
     localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
     localScreenStreamRef.current = null;
     setLocalScreenStream(null);
     setIsSharingScreen(false);
     for (const pc of screenPeersRef.current.values()) pc.close();
     screenPeersRef.current.clear();
-    if (!sendWs({ type: 'screen:status', isSharing: false })) {
-      setRoom((prev) =>
-        prev
+
+    const prevRoom = roomRef.current;
+    if (prevRoom) {
+      const nextTv: TVState =
+        prevRoom.tv.mode === 'screen'
           ? {
-              ...prev,
-              players: prev.players.map((p) => (p.id === youId ? { ...p, isSharingScreen: false } : p)),
-              tv:
-                prev.tv.mode === 'screen'
-                  ? { ...prev.tv, mode: 'idle', screenSharerId: null, title: 'Standby — Cozy Rain Channel', isPlaying: false, updatedAt: Date.now() }
-                  : prev.tv,
+              ...prevRoom.tv,
+              mode: 'idle',
+              screenSharerId: null,
+              title: 'Standby — Cozy Rain Channel',
+              isPlaying: false,
+              updatedAt: Date.now(),
             }
-          : prev,
-      );
+          : prevRoom.tv;
+      setRoom({
+        ...prevRoom,
+        players: prevRoom.players.map((p) => (p.id === youId ? { ...p, isSharingScreen: false } : p)),
+        tv: nextTv,
+      });
+      if (roomCode && auth.currentUser) {
+        void updateMemberFields(roomCode, { isSharingScreen: false }).catch(() => {});
+        if (prevRoom.tv.mode === 'screen') {
+          void writeRoomGameState(roomCode, 'tv', stripUndefined(nextTv as unknown as Record<string, unknown>)).catch(() => {});
+        }
+      }
     }
-  }, [sendWs, youId]);
+  }, [youId]);
 
   const startScreenShare = useCallback(async () => {
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      optsRef.current.onError?.('Screen sharing is not supported on this device or browser.');
+      optsRef.current.onError?.('Berbagi layar tidak didukung di perangkat atau browser ini.');
       return;
     }
     try {
@@ -659,17 +819,26 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
       setLocalScreenStream(stream);
       setIsSharingScreen(true);
 
-      const sent = sendWs({ type: 'screen:status', isSharing: true });
-      if (!sent) {
-        setRoom((prev) =>
-          prev
-            ? {
-                ...prev,
-                players: prev.players.map((p) => (p.id === youId ? { ...p, isSharingScreen: true } : p)),
-                tv: { ...prev.tv, mode: 'screen', screenSharerId: youId, title: 'Local Screen Share', isPlaying: true, updatedAt: Date.now() },
-              }
-            : prev,
-        );
+      const roomCode = activeFirestoreRoomRef.current;
+      const prevRoom = roomRef.current;
+      if (prevRoom) {
+        const nextTv: TVState = {
+          ...prevRoom.tv,
+          mode: 'screen',
+          screenSharerId: youId,
+          title: roomCode ? `${optsRef.current.nickname}'s Screen` : 'Local Screen Share',
+          isPlaying: true,
+          updatedAt: Date.now(),
+        };
+        setRoom({
+          ...prevRoom,
+          players: prevRoom.players.map((p) => (p.id === youId ? { ...p, isSharingScreen: true } : p)),
+          tv: nextTv,
+        });
+        if (roomCode && auth.currentUser) {
+          void updateMemberFields(roomCode, { isSharingScreen: true }).catch(() => {});
+          void writeRoomGameState(roomCode, 'tv', stripUndefined(nextTv as unknown as Record<string, unknown>)).catch(() => {});
+        }
       }
 
       const track = stream.getVideoTracks()[0];
@@ -677,8 +846,8 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
         track.onended = () => stopScreenShare();
       }
 
-      if (sent) {
-        const currentPlayers = room?.players ?? [];
+      if (roomCode && auth.currentUser) {
+        const currentPlayers = roomRef.current?.players ?? [];
         for (const p of currentPlayers) {
           if (p.id !== youId) {
             ensureScreenPeer(p.id, true);
@@ -686,9 +855,9 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
         }
       }
     } catch {
-      optsRef.current.onError?.('Screen sharing was cancelled or denied.');
+      optsRef.current.onError?.('Berbagi layar dibatalkan atau ditolak.');
     }
-  }, [ensureScreenPeer, room?.players, sendWs, stopScreenShare, youId]);
+  }, [ensureScreenPeer, stopScreenShare, youId]);
 
   const setPeerVolume = useCallback((peerId: string, volume: number) => {
     setPeerVolumes((prev) => ({ ...prev, [peerId]: volume }));
@@ -697,10 +866,16 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
   const sendChat = useCallback((text: string) => {
     const clean = sanitizeChatText(text);
     if (!clean) return;
-    if (sendWs({ type: 'chat:send', text: clean })) return;
+    const roomCode = activeFirestoreRoomRef.current;
+    if (roomCode && auth.currentUser) {
+      void sendFirestoreChatMessage(roomCode, optsRef.current.nickname, clean, 'chat').catch(() => {
+        optsRef.current.onError?.('Gagal mengirim pesan chat.');
+      });
+      return;
+    }
     const msg: ChatMessage = {
       id: makeLocalId('msg'),
-      roomCode: room?.code || 'RAINY1',
+      roomCode: roomRef.current?.code || 'RAINY1',
       senderId: youId,
       senderName: optsRef.current.nickname,
       text: clean,
@@ -708,49 +883,65 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
       timestamp: Date.now(),
     };
     setMessages((prev) => [...prev, msg]);
-  }, [room?.code, sendWs, youId]);
+  }, [youId]);
 
   const sendEmote = useCallback((action: EmoteType) => {
     if (!ALLOWED_EMOTES.includes(action)) return;
-    if (sendWs({ type: 'player:emote', action })) return;
     setRoom((prev) =>
-      prev
-        ? { ...prev, players: prev.players.map((p) => (p.id === youId ? { ...p, action } : p)) }
-        : prev,
+      prev ? { ...prev, players: prev.players.map((p) => (p.id === youId ? { ...p, action } : p)) } : prev,
     );
-  }, [sendWs, youId]);
+    const roomCode = activeFirestoreRoomRef.current;
+    if (roomCode && auth.currentUser) {
+      void updateMemberFields(roomCode, { action }).catch(() => {});
+    }
+  }, [youId]);
 
   const sendReaction = useCallback((emoji: string) => {
     if (!ALLOWED_EMOJIS.includes(emoji)) return;
-    if (sendWs({ type: 'player:reaction', emoji })) return;
-    const timestamp = Date.now();
+    const reaction = { emoji, timestamp: Date.now() };
     setRoom((prev) =>
       prev
         ? {
             ...prev,
-            players: prev.players.map((p) =>
-              p.id === youId ? { ...p, lastReaction: { emoji, timestamp } } : p,
-            ),
+            players: prev.players.map((p) => (p.id === youId ? { ...p, lastReaction: reaction } : p)),
           }
         : prev,
     );
-  }, [sendWs, youId]);
+    const roomCode = activeFirestoreRoomRef.current;
+    if (roomCode && auth.currentUser) {
+      void updateMemberFields(roomCode, { lastReaction: reaction }).catch(() => {});
+    }
+  }, [youId]);
 
-  const movePlayer = useCallback((x: number, y: number, z: number, rotationY: number, seatIndex: number, action: EmoteType) => {
-    setRoom((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        players: prev.players.map((p) => (p.id === youId ? { ...p, x, y, z, rotationY, seatIndex, action } : p)),
-      };
-    });
-    sendWs({ type: 'player:move', x, y, z, rotationY, seatIndex, action });
-  }, [sendWs, youId]);
+  const movePlayer = useCallback(
+    (x: number, y: number, z: number, rotationY: number, seatIndex: number, action: EmoteType) => {
+      setRoom((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          players: prev.players.map((p) => (p.id === youId ? { ...p, x, y, z, rotationY, seatIndex, action } : p)),
+        };
+      });
+
+      const roomCode = activeFirestoreRoomRef.current;
+      if (!roomCode || !auth.currentUser) return;
+      pendingPoseRef.current = { x, y, z, rotationY, seatIndex, action };
+      const elapsed = Date.now() - lastPoseWriteRef.current;
+      if (elapsed >= DEFAULT_PRESENCE_CONFIG.poseWriteThrottleMs && poseTimerRef.current === null) {
+        flushPendingPose();
+      } else if (poseTimerRef.current === null) {
+        poseTimerRef.current = window.setTimeout(
+          flushPendingPose,
+          Math.max(120, DEFAULT_PRESENCE_CONFIG.poseWriteThrottleMs - elapsed),
+        );
+      }
+    },
+    [flushPendingPose, youId],
+  );
 
   const updateCharacter = useCallback((nickname: string, character: CharacterConfig) => {
     const cleanName = sanitizeNickname(nickname);
     const cleanChar = sanitizeCharacter(character);
-    if (sendWs({ type: 'player:character', nickname: cleanName, character: cleanChar })) return;
     setRoom((prev) =>
       prev
         ? {
@@ -759,100 +950,155 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
           }
         : prev,
     );
-  }, [sendWs, youId]);
+    const roomCode = activeFirestoreRoomRef.current;
+    if (roomCode && auth.currentUser) {
+      void updateMemberFields(roomCode, { username: cleanName, character: cleanChar }).catch(() => {});
+    }
+  }, [youId]);
 
   const updateTv = useCallback((patch: Partial<TVState>) => {
-    if (sendWs({ type: 'tv:update', patch })) return;
+    let nextTv: TVState | null = null;
     setRoom((prev) => {
       if (!prev) return prev;
-      const next: TVState = {
+      nextTv = {
         ...prev.tv,
         ...patch,
         volume: patch.volume !== undefined ? clamp(patch.volume, 0, 1) : prev.tv.volume,
         updatedAt: Date.now(),
       };
-      return { ...prev, tv: next };
+      return { ...prev, tv: nextTv };
     });
-  }, [sendWs]);
+    const roomCode = activeFirestoreRoomRef.current;
+    if (roomCode && auth.currentUser && nextTv) {
+      void writeRoomGameState(roomCode, 'tv', stripUndefined(nextTv as unknown as Record<string, unknown>)).catch(() => {});
+    }
+  }, []);
 
   const updateRadio = useCallback((patch: Partial<RadioState>) => {
-    if (sendWs({ type: 'radio:update', patch })) return;
+    let nextRadio: RadioState | null = null;
     setRoom((prev) => {
       if (!prev) return prev;
-      return {
-        ...prev,
-        radio: {
-          ...prev.radio,
-          ...patch,
-          volume: patch.volume !== undefined ? clamp(patch.volume, 0, 1) : prev.radio.volume,
-        },
+      nextRadio = {
+        ...prev.radio,
+        ...patch,
+        volume: patch.volume !== undefined ? clamp(patch.volume, 0, 1) : prev.radio.volume,
       };
+      return { ...prev, radio: nextRadio };
     });
-  }, [sendWs]);
+    const roomCode = activeFirestoreRoomRef.current;
+    if (roomCode && auth.currentUser && nextRadio) {
+      void writeRoomGameState(roomCode, 'radio', stripUndefined(nextRadio as unknown as Record<string, unknown>)).catch(() => {});
+    }
+  }, []);
 
   const updateLamp = useCallback((patch: Partial<LampState>) => {
-    if (sendWs({ type: 'lamp:update', patch })) return;
+    let nextLamp: LampState | null = null;
     setRoom((prev) => {
       if (!prev) return prev;
-      return {
-        ...prev,
-        lamp: {
-          ...prev.lamp,
-          ...patch,
-          intensity: patch.intensity !== undefined ? clamp(patch.intensity, 0.1, 1.8) : prev.lamp.intensity,
-          warmth: patch.warmth !== undefined ? clamp(patch.warmth, 0, 1) : prev.lamp.warmth,
-        },
+      nextLamp = {
+        ...prev.lamp,
+        ...patch,
+        intensity: patch.intensity !== undefined ? clamp(patch.intensity, 0.1, 1.8) : prev.lamp.intensity,
+        warmth: patch.warmth !== undefined ? clamp(patch.warmth, 0, 1) : prev.lamp.warmth,
       };
+      return { ...prev, lamp: nextLamp };
     });
-  }, [sendWs]);
+    const roomCode = activeFirestoreRoomRef.current;
+    if (roomCode && auth.currentUser && nextLamp) {
+      void writeRoomGameState(roomCode, 'lamp', stripUndefined(nextLamp as unknown as Record<string, unknown>)).catch(() => {});
+    }
+  }, []);
 
   const updateWindow = useCallback((patch: Partial<WindowState>) => {
-    if (sendWs({ type: 'window:update', patch })) return;
+    let nextWin: WindowState | null = null;
     setRoom((prev) => {
       if (!prev) return prev;
-      return {
-        ...prev,
-        window: {
-          ...prev.window,
-          ...patch,
-          fogLevel: patch.fogLevel !== undefined ? clamp(patch.fogLevel, 0, 1) : prev.window.fogLevel,
-          rainIntensity: patch.rainIntensity !== undefined ? clamp(patch.rainIntensity, 0, 1) : prev.window.rainIntensity,
-          curtainOpen: patch.curtainOpen !== undefined ? clamp(patch.curtainOpen, 0, 1) : prev.window.curtainOpen,
-          wipeSeed: prev.window.wipeSeed + 1,
-        },
+      nextWin = {
+        ...prev.window,
+        ...patch,
+        fogLevel: patch.fogLevel !== undefined ? clamp(patch.fogLevel, 0, 1) : prev.window.fogLevel,
+        rainIntensity: patch.rainIntensity !== undefined ? clamp(patch.rainIntensity, 0, 1) : prev.window.rainIntensity,
+        curtainOpen: patch.curtainOpen !== undefined ? clamp(patch.curtainOpen, 0, 1) : prev.window.curtainOpen,
+        wipeSeed: prev.window.wipeSeed + 1,
       };
+      return { ...prev, window: nextWin };
     });
-  }, [sendWs]);
+    const roomCode = activeFirestoreRoomRef.current;
+    if (roomCode && auth.currentUser && nextWin) {
+      pendingWindowRef.current = nextWin;
+      const elapsed = Date.now() - lastWindowWriteRef.current;
+      if (elapsed >= DEFAULT_PRESENCE_CONFIG.windowWriteThrottleMs && windowTimerRef.current === null) {
+        flushPendingWindow();
+      } else if (windowTimerRef.current === null) {
+        windowTimerRef.current = window.setTimeout(
+          flushPendingWindow,
+          Math.max(120, DEFAULT_PRESENCE_CONFIG.windowWriteThrottleMs - elapsed),
+        );
+      }
+    }
+  }, [flushPendingWindow]);
 
   const wipeWindow = useCallback((x: number, y: number, r = 0.09) => {
-    if (sendWs({ type: 'window:wipe', x, y, r })) return;
+    let nextWin: WindowState | null = null;
     setRoom((prev) => {
       if (!prev) return prev;
-      return {
-        ...prev,
-        window: {
-          ...prev.window,
-          clearedPatches: appendClearedPatch(prev.window.clearedPatches, x, y, r),
-          wipeSeed: prev.window.wipeSeed + 1,
-        },
+      nextWin = {
+        ...prev.window,
+        clearedPatches: appendClearedPatch(prev.window.clearedPatches, x, y, r),
+        wipeSeed: prev.window.wipeSeed + 1,
       };
+      return { ...prev, window: nextWin };
     });
-  }, [sendWs]);
+    const roomCode = activeFirestoreRoomRef.current;
+    if (roomCode && auth.currentUser && nextWin) {
+      pendingWindowRef.current = nextWin;
+      const elapsed = Date.now() - lastWindowWriteRef.current;
+      if (elapsed >= DEFAULT_PRESENCE_CONFIG.windowWriteThrottleMs && windowTimerRef.current === null) {
+        flushPendingWindow();
+      } else if (windowTimerRef.current === null) {
+        windowTimerRef.current = window.setTimeout(
+          flushPendingWindow,
+          Math.max(120, DEFAULT_PRESENCE_CONFIG.windowWriteThrottleMs - elapsed),
+        );
+      }
+    }
+  }, [flushPendingWindow]);
 
   const updateTable = useCallback((patch: Partial<TableState>) => {
-    if (sendWs({ type: 'table:update', patch })) return;
-    setRoom((prev) => (prev ? { ...prev, table: { ...prev.table, ...patch } } : prev));
-  }, [sendWs]);
+    let nextTable: TableState | null = null;
+    setRoom((prev) => {
+      if (!prev) return prev;
+      nextTable = { ...prev.table, ...patch };
+      return { ...prev, table: nextTable };
+    });
+    const roomCode = activeFirestoreRoomRef.current;
+    if (roomCode && auth.currentUser && nextTable) {
+      void writeRoomGameState(roomCode, 'table', stripUndefined(nextTable as unknown as Record<string, unknown>)).catch(() => {});
+    }
+  }, []);
 
   const updateTimeOfDay = useCallback((timeOfDay: TimeOfDay) => {
-    if (sendWs({ type: 'time:update', timeOfDay })) return;
     setRoom((prev) => (prev ? { ...prev, timeOfDay } : prev));
-  }, [sendWs]);
+    const roomCode = activeFirestoreRoomRef.current;
+    if (roomCode && auth.currentUser) {
+      void updateRoomTimeOfDayFirestore(roomCode, timeOfDay).catch(() => {});
+    }
+  }, []);
 
   const updateSettings = useCallback((patch: Partial<RoomSettings>) => {
-    if (sendWs({ type: 'settings:update', patch })) return;
-    setRoom((prev) => (prev ? { ...prev, settings: { ...prev.settings, ...patch } } : prev));
-  }, [sendWs]);
+    let nextSettings: RoomSettings | null = null;
+    setRoom((prev) => {
+      if (!prev) return prev;
+      nextSettings = { ...prev.settings, ...patch };
+      return { ...prev, settings: nextSettings };
+    });
+    const roomCode = activeFirestoreRoomRef.current;
+    if (roomCode && auth.currentUser && nextSettings) {
+      void updateRoomSettingsFirestore(roomCode, nextSettings).catch(() => {
+        optsRef.current.onError?.('Hanya host room yang dapat mengubah pengaturan privasi.');
+      });
+    }
+  }, []);
 
   const addLocalMedia = useCallback((item: SharedMediaItem) => {
     setMedia((prev) => (prev.some((m) => m.id === item.id) ? prev : [item, ...prev]));
@@ -870,14 +1116,12 @@ export function useMultiplayer(opts: UseMultiplayerOptions) {
   useEffect(() => {
     return () => {
       connectAttemptIdRef.current += 1;
-      intentionallyClosedRef.current = true;
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
-      wsRef.current?.close();
+      teardownFirestoreSession();
       localAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
       localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
       cleanupPeerMaps();
     };
-  }, [cleanupPeerMaps]);
+  }, [cleanupPeerMaps, teardownFirestoreSession]);
 
   return {
     status,

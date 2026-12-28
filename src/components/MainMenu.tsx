@@ -2,6 +2,10 @@ import { Compass, Info, KeyRound, Lock, Moon, Play, Settings, UserRound } from '
 
 interface MainMenuProps {
   nickname: string;
+  authUserLabel?: string | null;
+  authBusy?: boolean;
+  onSignIn?: () => void;
+  onSignOut?: () => void;
   onEnterVan: () => void;
   onEnterSleepMode?: () => void;
   onCreatePrivate: () => void;
@@ -14,6 +18,10 @@ interface MainMenuProps {
 
 export function MainMenu({
   nickname,
+  authUserLabel,
+  authBusy,
+  onSignIn,
+  onSignOut,
   onEnterVan,
   onEnterSleepMode,
   onCreatePrivate,
@@ -146,9 +154,46 @@ export function MainMenu({
           </button>
         </div>
 
-        {/* Quiet unboxed metadata hint */}
-        <div className="text-xs text-[#cbbdad] drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)]">
-          Signed in as <span className="text-[#f6f0e8]">{nickname}</span> · Drag to look · Click objects inside
+        {/* Quiet unboxed metadata hint + Cloud Firestore auth control */}
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#cbbdad] drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)]">
+          <span>
+            {authUserLabel ? (
+              <>
+                Online as <span className="text-[#f6f0e8]">{authUserLabel}</span>
+              </>
+            ) : (
+              <>
+                Solo as <span className="text-[#f6f0e8]">{nickname}</span>
+              </>
+            )}
+          </span>
+          {authUserLabel && onSignOut ? (
+            <>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={onSignOut}
+                className="text-[#e8a468] hover:text-[#f6c493] underline underline-offset-2 cursor-pointer disabled:opacity-60"
+              >
+                Keluar
+              </button>
+            </>
+          ) : onSignIn ? (
+            <>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={onSignIn}
+                className="text-[#e8a468] hover:text-[#f6c493] underline underline-offset-2 cursor-pointer disabled:opacity-60"
+              >
+                {authBusy ? 'Menghubungkan...' : 'Login Google'}
+              </button>
+            </>
+          ) : null}
+          <span aria-hidden="true">·</span>
+          <span>Drag to look · Click objects inside</span>
         </div>
       </div>
     </div>

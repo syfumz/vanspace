@@ -34,7 +34,8 @@ import {
   updateProfileCharacter,
 } from './utils/storage';
 import { VanAudioEngine } from './utils/audioEngine';
-import { useMultiplayer } from './hooks/useMultiplayer';
+import { useMultiplayer, type ConnectRoomOptions } from './hooks/useMultiplayer';
+import { useFirebaseAuth } from './contexts/FirebaseAuthContext';
 import {
   TV_OVERLAY_HEIGHT,
   TV_OVERLAY_WIDTH,
@@ -99,6 +100,7 @@ interface WebKitElement extends HTMLElement {
 }
 
 export default function App() {
+  const { user: authUser, authBusy, signInGoogle, signOut: signOutAuth } = useFirebaseAuth();
   const [profile, setProfile] = useState<UserProfile>(() => loadLocalProfile());
   const [prefs, setPrefs] = useState<UserPreferences>(() => loadPreferences());
   const [mode, setMode] = useState<'title' | 'playing'>('title');
@@ -287,12 +289,23 @@ export default function App() {
     audioRef.current?.playSfx('notify');
   }, []);
 
+  const effectiveUserId = authUser?.uid ?? profile.id;
+  const effectiveNickname = profile.nickname || authUser?.displayName || 'Traveler';
+
+  const handleRoomRemoved = useCallback((reason: string) => {
+    setToastError(reason);
+    setActivePanel('none');
+    setShowSettingsInVan(false);
+    setMode('title');
+  }, []);
+
   const mp = useMultiplayer({
-    userId: profile.id,
-    nickname: profile.nickname,
+    userId: effectiveUserId,
+    nickname: effectiveNickname,
     character: profile.character,
     voiceVolume: computeEffectiveGain(prefs.audio, 'voice'),
     onError: showError,
+    onRoomRemoved: handleRoomRemoved,
   });
 
   const handleChangeRainPreset = useCallback((rainPreset: RainPreset) => {
@@ -395,7 +408,7 @@ export default function App() {
 
   // Enter room helper
   const enterRoom = useCallback(
-    (code: string, fromUserGesture = true, localOpts?: { name?: string; timeOfDay?: TimeOfDay; forceLocal?: boolean }) => {
+    (code: string, fromUserGesture = true, localOpts?: ConnectRoomOptions) => {
       if (fromUserGesture) {
         audioRef.current?.unlock();
         audioRef.current?.playSfx('soft');
@@ -726,7 +739,7 @@ export default function App() {
       curtainOpen: fallbackRoom.window.curtainOpen,
       tvPowerOn: cabinState.tvPowerOn,
     };
-    enterRoom(DEFAULT_PUBLIC_ROOM, true);
+    enterRoom(DEFAULT_PUBLIC_ROOM, true, { forceLocal: true });
     setRestMode((prev) =>
       enterSleepMode(prev, snap, prefs.environmentPreset, fallbackRoom.window.rainIntensity),
     );
@@ -1123,8 +1136,12 @@ export default function App() {
       {/* Title / Main Menu Overlay */}
       {mode === 'title' && (
         <MainMenu
-          nickname={profile.nickname}
-          onEnterVan={() => enterRoom(DEFAULT_PUBLIC_ROOM)}
+          nickname={effectiveNickname}
+          authUserLabel={authUser ? (authUser.displayName || authUser.email || 'Tamu Online') : null}
+          authBusy={authBusy}
+          onSignIn={() => void signInGoogle()}
+          onSignOut={() => void signOutAuth()}
+          onEnterVan={() => enterRoom(DEFAULT_PUBLIC_ROOM, true, { forceLocal: true })}
           onEnterSleepMode={handleEnterSleepFromMenu}
           onCreatePrivate={() => setTitleModal('create')}
           onJoinCode={() => setTitleModal('join')}
@@ -1138,16 +1155,18 @@ export default function App() {
       {/* Title Modals */}
       {mode === 'title' && titleModal === 'create' && (
         <CreateRoomModal
-          hostId={profile.id}
+          hostId={effectiveUserId}
+          username={effectiveNickname}
+          character={profile.character}
           onClose={() => setTitleModal('none')}
           onRoomCreated={(code, localOpts) => enterRoom(code, true, localOpts)}
         />
       )}
       {mode === 'title' && titleModal === 'join' && (
-        <JoinRoomModal onClose={() => setTitleModal('none')} onJoin={(code) => enterRoom(code, true)} />
+        <JoinRoomModal onClose={() => setTitleModal('none')} onJoin={(code, localOpts) => enterRoom(code, true, localOpts)} />
       )}
       {mode === 'title' && titleModal === 'public' && (
-        <PublicRoomsModal onClose={() => setTitleModal('none')} onJoin={(code) => enterRoom(code, true)} />
+        <PublicRoomsModal onClose={() => setTitleModal('none')} onJoin={(code, localOpts) => enterRoom(code, true, localOpts)} />
       )}
       {mode === 'title' && titleModal === 'character' && (
         <CharacterEditor

@@ -1,0 +1,148 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Room",
+      "description": "A multiplayer VANSPACE camper van room document.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "minLength": 4, "maxLength": 16, "pattern": "^[A-Z0-9]{4,16}$" },
+        "roomName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 120 },
+        "visibility": { "type": "string", "enum": ["private", "public"] },
+        "hostUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["active", "empty_pending_cleanup", "deleting"] },
+        "playerCount": { "type": "number" },
+        "maxPlayers": { "type": "number" },
+        "isLocked": { "type": "boolean" },
+        "timeOfDay": { "type": "string", "enum": ["day", "evening", "night"] },
+        "settings": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "cleanupLockUntil": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "roomId",
+        "roomName",
+        "description",
+        "visibility",
+        "hostUid",
+        "status",
+        "playerCount",
+        "maxPlayers",
+        "isLocked",
+        "timeOfDay",
+        "settings",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomMember": {
+      "title": "RoomMember",
+      "description": "An active or reconnecting player inside a VANSPACE room.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomId": { "type": "string", "minLength": 4, "maxLength": 16, "pattern": "^[A-Z0-9]{4,16}$" },
+        "username": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "character": { "type": "object" },
+        "seatIndex": { "type": "number" },
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "z": { "type": "number" },
+        "rotationY": { "type": "number" },
+        "action": { "type": "string", "enum": ["idle", "sit", "walk", "wave", "laugh", "dance"] },
+        "isMuted": { "type": "boolean" },
+        "isSpeaking": { "type": "boolean" },
+        "isSharingScreen": { "type": "boolean" },
+        "isHost": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "away", "inactive"] },
+        "lastReaction": { "type": "object" },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "lastActiveAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "roomId",
+        "username",
+        "character",
+        "seatIndex",
+        "x",
+        "y",
+        "z",
+        "rotationY",
+        "action",
+        "isMuted",
+        "isSpeaking",
+        "isSharingScreen",
+        "isHost",
+        "status",
+        "joinedAt",
+        "lastActiveAt"
+      ]
+    },
+    "RoomGameState": {
+      "title": "RoomGameState",
+      "description": "Shared modular room subsystem state (tv, radio, lamp, window, table).",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "minLength": 4, "maxLength": 16, "pattern": "^[A-Z0-9]{4,16}$" },
+        "stateId": { "type": "string", "enum": ["tv", "radio", "lamp", "window", "table"] },
+        "payload": { "type": "object" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "stateId", "payload", "updatedBy", "updatedAt"]
+    },
+    "RoomMessage": {
+      "title": "RoomMessage",
+      "description": "Immutable chat/system message scoped to a room.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "minLength": 4, "maxLength": 16, "pattern": "^[A-Z0-9]{4,16}$" },
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "kind": { "type": "string", "enum": ["chat", "system", "emote"] },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "senderId", "senderName", "text", "kind", "timestamp"]
+    },
+    "RoomSignal": {
+      "title": "RoomSignal",
+      "description": "Ephemeral WebRTC SDP/ICE signaling relay document addressed to one room member.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "minLength": 4, "maxLength": 16, "pattern": "^[A-Z0-9]{4,16}$" },
+        "fromUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "toUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channel": { "type": "string", "enum": ["voice", "screen"] },
+        "kind": { "type": "string", "enum": ["offer", "answer", "candidate"] },
+        "payload": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "fromUid", "toUid", "channel", "kind", "payload", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/Room" },
+      "description": "Top-level room metadata, visibility, hostUid, lifecycle status, and playerCount."
+    },
+    "/rooms/{roomId}/members/{userId}": {
+      "schema": { "$ref": "#/entities/RoomMember" },
+      "description": "Per-member identity, avatar, pose, heartbeat lastActiveAt, status, and host flag."
+    },
+    "/rooms/{roomId}/gameState/{stateId}": {
+      "schema": { "$ref": "#/entities/RoomGameState" },
+      "description": "Modular shared state documents for tv, radio, lamp, window, and table."
+    },
+    "/rooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/RoomMessage" },
+      "description": "Room chat messages (append-only, cleaned up with room by Cloud Functions)."
+    },
+    "/rooms/{roomId}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/RoomSignal" },
+      "description": "Ephemeral WebRTC signaling messages for voice and screen sharing."
+    }
+  }
+}
